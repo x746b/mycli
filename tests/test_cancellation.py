@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline Ctrl+C regression: python3 tools/test_cancellation.py [binary]."""
+"""Offline Ctrl+C regression: python3 tests/test_cancellation.py [binary]."""
 
 import http.server
 import os

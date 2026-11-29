@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline request/stream regression: python3 tools/test_reasoning.py [binary]."""
+"""Offline request/stream regression: python3 tests/test_reasoning.py [binary]."""
 
 import http.server
 import json

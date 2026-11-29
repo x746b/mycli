@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline prompt/config/reload regression: python3 tools/test_prompts.py [binary]."""
+"""Offline prompt/config/reload regression: python3 tests/test_prompts.py [binary]."""
 import http.server
 import json
 import os
