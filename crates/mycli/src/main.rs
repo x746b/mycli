@@ -2,6 +2,7 @@
 //! Local-first (oMLX), cloud-ready (Kimi, DeepSeek).
 
 mod config;
+mod help;
 mod background;
 mod keys;
 mod latex;
@@ -9,6 +10,8 @@ mod latex_layout;
 mod markdown;
 mod output_view;
 mod prompts;
+mod reasoning_cache;
+mod reasoning_discovery;
 mod render;
 mod repl;
 mod status;
@@ -88,6 +91,10 @@ pub struct Cli {
     /// Show config and exit
     #[arg(long)]
     pub show_config: bool,
+
+    /// Discover reasoning levels from local chat templates (all models, or MODEL), print a table and exit
+    #[arg(long, value_name = "MODEL", num_args = 0..=1, default_missing_value = "")]
+    pub discover_reasoning: Option<String>,
 }
 
 #[tokio::main]
@@ -109,6 +116,25 @@ async fn main() -> anyhow::Result<()> {
 
     if cli.show_config {
         println!("{}", toml::to_string_pretty(&cfg.redacted())?);
+        return Ok(());
+    }
+
+    reasoning_cache::init();
+    if let Some(model) = cli.discover_reasoning.clone() {
+        anyhow::ensure!(cfg.is_local(), "--discover-reasoning reads local chat templates; select a local server, not --cloud");
+        let (base_url, api_key) = (cfg.base_url.clone(), cfg.api_key.clone());
+        let rows = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            if model.is_empty() {
+                reasoning_cache::discover_all(&base_url, &api_key)
+            } else {
+                Ok(vec![(model.clone(), reasoning_cache::discover(&base_url, &api_key, &model))])
+            }
+        }).await??;
+        print!("{}", reasoning_cache::table(&rows));
+        for notice in reasoning_cache::take_notices() {
+            eprintln!("{notice}");
+        }
+        println!("Saved to {}", reasoning_cache::path().display());
         return Ok(());
     }
 

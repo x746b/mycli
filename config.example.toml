@@ -40,6 +40,9 @@ api_key = "omlx-xxxxxxxxxxxxxxxxxxxx"
 # reasoning_levels = ["low", "high"] # optional: use only backend-supported values
 # Omitted levels use built-in model knowledge; [] disables levels. Named profiles
 # do not inherit top-level reasoning_levels. /reasoning default clears explicit effort.
+# Without reasoning_levels, oMLX models use levels discovered from their chat template,
+# cached with per-model presets in ~/.config/mycli/reasoning.toml (/reasoning preset,
+# /reasoning discover [all], mycli --discover-reasoning).
 # web_search defaults to false: enable only for oMLX's search extension.
 
 # [local.glm]

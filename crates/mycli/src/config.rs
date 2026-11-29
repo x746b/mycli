@@ -395,17 +395,24 @@ impl Config {
             || self.base_url.contains("localhost")
     }
 
-    pub fn reasoning_levels_override(&self) -> Option<&[String]> {
-        if self.is_local() { self.reasoning_levels.as_deref() } else { None }
+    /// Levels that replace the built-in list, local servers only: the
+    /// profile's `reasoning_levels` (`[]` disables levels), else the levels
+    /// discovered from the model's chat template (reasoning.toml).
+    pub fn reasoning_levels_for(&self, model: &str) -> Option<Vec<String>> {
+        if !self.is_local() {
+            return None;
+        }
+        self.reasoning_levels.clone().or_else(|| crate::reasoning_cache::levels(model))
     }
 
-    pub fn reasoning_choices<'a>(&'a self, model: &str) -> Vec<&'a str> {
-        self.reasoning_levels_override().map(|items| items.iter().map(String::as_str).collect())
-            .unwrap_or_else(|| cersei_provider::reasoning::levels(model).to_vec())
+    pub fn reasoning_choices(&self, model: &str) -> Vec<String> {
+        self.reasoning_levels_for(model).unwrap_or_else(|| {
+            cersei_provider::reasoning::levels(model).iter().map(|s| s.to_string()).collect()
+        })
     }
 
     pub fn validate_reasoning(&self, model: &str, effort: &str) -> cersei_types::Result<()> {
-        cersei_provider::reasoning::validate_with_levels(model, effort, self.reasoning_levels_override())
+        cersei_provider::reasoning::validate_with_levels(model, effort, self.reasoning_levels_for(model).as_deref())
     }
 
     /// Reset settings that belong to a model before switching providers.

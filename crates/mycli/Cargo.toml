@@ -1,6 +1,6 @@
 [package]
 name = "mycli"
-version = "2.3.5"
+version = "2.4.0"
 edition = "2021"
 license = "MIT"
 description = "Lightweight AI coding CLI — local-first (oMLX), cloud-ready (Kimi, DeepSeek)"
@@ -57,3 +57,7 @@ async-trait = { workspace = true }
 ctrlc = "3"
 fs2 = "0.4"
 tempfile = { workspace = true }
+regex = { workspace = true }
+sha2 = { workspace = true }
+minijinja = { version = "3", default-features = false, features = ["builtins", "macros", "multi_template", "adjacent_loop_items", "std_collections", "json", "loop_controls", "preserve_order", "serde"] }
+minijinja-contrib = { version = "3", features = ["pycompat"] }

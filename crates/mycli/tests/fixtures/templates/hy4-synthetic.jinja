@@ -1,0 +1,21 @@
+{#- Synthetic Hy4-flash style template: validated allow-list with no_think. -#}
+{%- if reasoning_effort is defined and reasoning_effort is not none -%}
+    {%- if reasoning_effort not in ['max', 'high', 'no_think'] -%}
+        {{- raise_exception('reasoning_effort must be max, high or no_think') -}}
+    {%- endif -%}
+{%- endif -%}
+{%- set mode = reasoning_effort if reasoning_effort is defined and reasoning_effort is not none else 'high' -%}
+{{- bos_token -}}
+{%- for message in messages -%}
+    {{- '<|' ~ message.role ~ '|>' ~ message.content | trim ~ eos_token -}}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+    {{- '<|assistant|>' -}}
+    {%- if mode == 'no_think' -%}
+        {{- '<think></think>' -}}
+    {%- elif mode == 'max' -%}
+        {{- '<think budget="max">' -}}
+    {%- else -%}
+        {{- '<think>' -}}
+    {%- endif -%}
+{%- endif -%}

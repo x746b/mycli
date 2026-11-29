@@ -331,6 +331,10 @@ impl Completer for MyHelper {
         pos: usize,
         _ctx: &rustyline::Context<'_>,
     ) -> rustyline::Result<(usize, Vec<Pair>)> {
+        if let Some(matches) = crate::help::complete(line) {
+            let pairs = matches.into_iter().map(|c| Pair { display: c.clone(), replacement: c }).collect();
+            return Ok((0, pairs));
+        }
         if line.starts_with('/') {
             let candidates: Vec<Pair> = self
                 .commands
@@ -488,8 +492,13 @@ fn build_provider(config: &Config) -> anyhow::Result<(OpenAi, String)> {
             builder = builder.project(project);
         }
     }
-    if let Some(levels) = config.reasoning_levels_override() {
-        builder = builder.reasoning_levels(levels.to_vec());
+    // Discovery renders the model's chat template; cheap, and skipped when
+    // the cached template hash still matches.
+    if is_local {
+        off_runtime(|| crate::reasoning_cache::ensure(&config.base_url, &config.api_key, &model));
+    }
+    if let Some(levels) = config.reasoning_levels_for(&model) {
+        builder = builder.reasoning_levels(levels);
     }
     let provider = builder.build()?;
 
@@ -781,8 +790,22 @@ fn build_tools(tier: &str, working_dir: &std::path::Path, skills: &crate::skills
     tools
 }
 
-async fn build_agent(config: &Config, prompts: &crate::prompts::Prompts, skills: &crate::skills::Skills, cancel_token: CancellationToken) -> anyhow::Result<(Agent, String)> {
+/// Starting effort: an explicit `reasoning_effort` (profile, config, CLI or
+/// this session's choice), else the model's preset from reasoning.toml.
+fn apply_reasoning_preset(config: &mut Config, model: &str) {
+    if config.reasoning_effort.is_none() && config.is_local() {
+        if let Some(preset) = crate::reasoning_cache::preset(model) {
+            if config.validate_reasoning(model, &preset).is_ok() {
+                config.reasoning_effort = Some(preset);
+            }
+        }
+    }
+}
+
+async fn build_agent(config: &mut Config, prompts: &crate::prompts::Prompts, skills: &crate::skills::Skills, cancel_token: CancellationToken) -> anyhow::Result<(Agent, String)> {
     let (provider, resolved_model) = build_provider(config)?;
+    apply_reasoning_preset(config, &resolved_model);
+    let config = &*config;
     let effort = config.reasoning_effort.as_deref().filter(|e| *e != "default");
     if let Some(effort) = effort {
         config.validate_reasoning(&resolved_model, effort)?;
@@ -1400,45 +1423,26 @@ fn launch_benchmark(args: &[String], renderer: &mut Renderer) {
 fn handle_command(cmd: &str, args: &str, config: &Config, current_model: &str, prompts: &crate::prompts::Prompts) -> CommandResult {
     match cmd {
         "help" | "h" => {
-            eprintln!("\x1b[36mCommands:\x1b[0m");
-            eprintln!("  /help              Show this help");
-            eprintln!("  /model             Pick local oMLX model");
-            eprintln!("  /model <name>      Switch to a local model");
-            eprintln!("  /local [name]      Pick or load a configured local model profile");
-            eprintln!("  /cloud             Pick cloud provider and reasoning level");
-            eprintln!("  /reasoning [level] Pick or set reasoning effort (default resets it)");
-            eprintln!("  /cloud <name>      Switch to cloud (e.g. kimi, deepseek)");
-            eprintln!("  /bench             Open the benchmark menu");
-            eprintln!("  /grade             Pick a cloud grader and grade saved results");
-            eprintln!("  /tools             Show active tool tier");
-            eprintln!("  /tools <tier>      Switch tier (simple/medium/full)");
-            eprintln!("  /tasks            List background commands (medium/full)");
-            eprintln!("  /tasks output <id> Read current output and exit status");
-            eprintln!("  /tasks stop <id|all> Stop background commands");
-            eprintln!("  /mcp               Show MCP server status");
-            eprintln!("  /mcp verbose       List all MCP tools grouped by server");
-            eprintln!("  /usage             Show cloud provider balances");
-            eprintln!("  /sessions          Pick a saved session; list, rename [id] <name>, path");
-            eprintln!("  /resume [id|name]   Resume a saved session (empty opens picker)");
-            eprintln!("  /memory            Show global memory; path, topics, reload");
-            eprintln!("  /remember <fact>   Add a durable fact to global MEMORY.md");
-            eprintln!("  /compact [focus]    Summarize older context; /compact status shows usage");
-            eprintln!("  /skill [name args]  Pick/run a skill; list, paths, reload");
-            eprintln!("  /prompts path|reload  Inspect or reload system-prompts.toml");
-            eprintln!("  /persona           Show or switch persona from system-prompts.toml");
-            eprintln!("  /thinking          Toggle reasoning display (same as ctrl+o)");
-            eprintln!("  /thinking on|off   Force reasoning on or off");
-            eprintln!("  /thinking last     Reprint the last reasoning block");
-            eprintln!("  /clear             Clear screen");
-            eprintln!("  /exit              Exit mycli");
-            eprintln!();
-            eprintln!("{ACCENT}Shortcuts:{RESET}");
-            eprintln!("  ctrl+u             Clear the entire input (ctrl+y restores it)");
-            eprintln!("  ctrl+o             Toggle reasoning display");
-            eprintln!("  ctrl+t             Browse full tool output (queued while a turn runs)");
-            eprintln!("  ctrl+c             Interrupt the current turn (twice to force exit)");
-            eprintln!("  ctrl+d             Exit");
-            eprintln!("  tab                Complete slash commands");
+            let width = ui::text_width();
+            if args.trim().is_empty() {
+                eprint!("{}", crate::help::overview(width));
+            } else if let Some(command) = crate::help::find(args) {
+                let mut extra = Vec::new();
+                if command.name == "reasoning" {
+                    let levels = config.reasoning_choices(current_model);
+                    extra.push(if levels.is_empty() {
+                        format!("{current_model}: no reasoning levels known")
+                    } else {
+                        format!("Levels for {current_model}: {}", levels.join(", "))
+                    });
+                    if let Some(preset) = config.is_local().then(|| crate::reasoning_cache::preset(current_model)).flatten() {
+                        extra.push(format!("Preset: {preset}"));
+                    }
+                }
+                eprint!("{}", crate::help::detail(command, width, &extra));
+            } else {
+                eprintln!("  {DIM}Unknown command '{}'. Type /help for the list.{RESET}", args.trim());
+            }
             CommandResult::Continue
         }
         "model" | "models" => {
@@ -1721,7 +1725,7 @@ fn apply_thinking_command(
 async fn rebuild_agent(
     agent: &mut Agent,
     current_model: &mut String,
-    config: &Config,
+    config: &mut Config,
     is_first: &mut bool,
     renderer: &mut Renderer,
     prompts: &crate::prompts::Prompts,
@@ -1731,6 +1735,7 @@ async fn rebuild_agent(
     let new_cancel = CancellationToken::new();
     match build_agent(config, prompts, skills, new_cancel).await {
         Ok((mut new_agent, resolved)) => {
+            let config = &*config;
             session.attach(&mut new_agent, false);
             if let Err(error) = session.sync(&new_agent, config, &resolved) {
                 renderer.error(&format!("Session checkpoint failed: {error:#}"));
@@ -1776,8 +1781,10 @@ fn pick_reasoning(config: &Config, model: &str, current: Option<&str>) -> Option
         eprintln!("  {DIM}No configurable reasoning levels are known for {model}; using its default.{RESET}");
         return Some(None);
     }
+    // Annotations come from discovery, which only describes local templates.
+    let discovered = if config.is_local() { crate::reasoning_cache::entry(model) } else { None };
     let mut values = vec!["default"];
-    values.extend_from_slice(&levels);
+    values.extend(levels.iter().map(String::as_str));
     let labels: Vec<String> = values.iter().map(|value| {
         let description = match *value {
             "default" => "Default — use the model's default",
@@ -1792,9 +1799,22 @@ fn pick_reasoning(config: &Config, model: &str, current: Option<&str>) -> Option
             "ultra" => "Ultra — extended reasoning, more token usage",
             "spoon" => "Spoon — Cold-Fusion research mode",
             "einstein" => "Einstein — Cold-Fusion brainstorming mode",
+            "no_think" => "No think — skip reasoning",
             _ => value,
         };
-        description.to_string()
+        let mut label = description.to_string();
+        if let Some(entry) = &discovered {
+            if entry.template_default.as_deref() == Some(*value) {
+                label.push_str(" (template default)");
+            }
+            if let Some(canonical) = entry.aliases.get(*value) {
+                label.push_str(&format!(" (same as {canonical})"));
+            }
+            if entry.preset.as_deref() == Some(*value) {
+                label.push_str(" [preset]");
+            }
+        }
+        label
     }).collect();
     let current_index = values.iter().position(|v| *v == current.unwrap_or("default")).unwrap_or(0);
     let selected = interactive_picker(&labels, &labels[current_index], &format!("Select reasoning level for {model}"))?;
@@ -1802,8 +1822,78 @@ fn pick_reasoning(config: &Config, model: &str, current: Option<&str>) -> Option
     Some((value != "default").then(|| value.to_string()))
 }
 
-fn remember_reasoning(config: &mut Config, effort: Option<String>) {
-    config.reasoning_effort = effort.clone();
+/// Why `/reasoning` has nothing to offer for a local model, and what to do.
+fn no_levels_notice(model: &str) -> String {
+    use crate::reasoning_discovery::Status;
+    let entry = crate::reasoning_cache::entry(model);
+    match (entry.as_ref().map(|e| e.status()), crate::reasoning_cache::last_problem(model)) {
+        (_, Some(Status::NotFound(why))) | (None, Some(Status::Unrenderable(why))) => format!(
+            "No reasoning levels known for {model}: {why}. Set reasoning_levels in a local profile, or use /thinking on|off where supported."),
+        (Some(Status::ThinkingOnly), _) =>
+            format!("{model}'s chat template has no reasoning levels, only a thinking switch: use /thinking on|off."),
+        (Some(Status::NoControl), _) =>
+            format!("{model}'s chat template has no reasoning control. Set reasoning_levels in a local profile if the model accepts levels anyway."),
+        (Some(Status::Unrenderable(why)), _) => format!(
+            "Could not read reasoning levels from {model}'s chat template ({why}). Set reasoning_levels in a local profile, or use /thinking on|off."),
+        _ => "No reasoning levels known for this model. Run /reasoning discover, or set reasoning_levels in its local profile.".into(),
+    }
+}
+
+/// `/reasoning discover`, `/reasoning discover all`, `/reasoning preset <level>`.
+/// Returns the effort to apply now when a preset changes it.
+fn reasoning_subcommand(arg: &str, config: &Config, model: &str, renderer: &mut Renderer) -> Option<Option<String>> {
+    let (sub, rest) = arg.split_once(' ').map(|(a, b)| (a, b.trim())).unwrap_or((arg, ""));
+    if !config.is_local() {
+        renderer.notice(&format!("/reasoning {sub} reads local chat templates; it does not apply to cloud providers."));
+        return None;
+    }
+    match sub {
+        "discover" if rest == "all" => {
+            match off_runtime(|| crate::reasoning_cache::discover_all(&config.base_url, &config.api_key)) {
+                Ok(rows) => eprint!("{}", crate::reasoning_cache::table(&rows)),
+                Err(e) => renderer.error(&format!("{e:#}")),
+            }
+            None
+        }
+        "discover" if rest.is_empty() => {
+            let found = off_runtime(|| crate::reasoning_cache::discover(&config.base_url, &config.api_key, model));
+            eprint!("{}", crate::reasoning_cache::table(&[(model.to_string(), found)]));
+            if config.reasoning_levels.is_some() {
+                renderer.notice("This local profile sets reasoning_levels; they take precedence over the discovered levels.");
+            }
+            None
+        }
+        "preset" if !rest.is_empty() => {
+            let level = if rest == "off" { "none" } else { rest };
+            if level == "default" {
+                return match crate::reasoning_cache::set_preset(model, None) {
+                    Ok(()) => { renderer.notice(&format!("reasoning preset for {model} removed")); Some(None) }
+                    Err(e) => { renderer.error(&format!("{e:#}")); None }
+                };
+            }
+            if let Err(e) = config.validate_reasoning(model, level) {
+                renderer.error(&e.to_string());
+                return None;
+            }
+            match crate::reasoning_cache::set_preset(model, Some(level)) {
+                Ok(()) => {
+                    renderer.notice(&format!("reasoning preset for {model} → {level} (saved to {})", crate::reasoning_cache::path().display()));
+                    Some(Some(level.to_string()))
+                }
+                Err(e) => { renderer.error(&format!("{e:#}")); None }
+            }
+        }
+        _ => {
+            renderer.notice("usage: /reasoning [level|default] · /reasoning preset <level|default> · /reasoning discover [all]");
+            None
+        }
+    }
+}
+
+fn remember_reasoning(config: &mut Config, model: &str, effort: Option<String>) {
+    // An explicit "default" keeps a later rebuild from re-applying the preset.
+    let keeps_default = effort.is_none() && config.is_local() && crate::reasoning_cache::preset(model).is_some();
+    config.reasoning_effort = if keeps_default { Some("default".into()) } else { effort.clone() };
     // Session-only preference; config.toml may supply a persistent default.
     // Store "default" explicitly to override an earlier profile setting.
     if let Some(name) = config.provider.strip_prefix("local:") {
@@ -1887,7 +1977,7 @@ pub async fn run(cli: Cli, config: Config) -> anyhow::Result<()> {
     config.persona = prompts.resolve_persona(&config.persona).to_owned();
     render::set_thinking_visible(config.show_thinking);
     render::logo();
-    let (mut agent, mut current_model) = build_agent(&config, &prompts, &skills, cancel_token.clone()).await?;
+    let (mut agent, mut current_model) = build_agent(&mut config, &prompts, &skills, cancel_token.clone()).await?;
     let mut session = if let Some(journal) = resumed {
         journal.attach(&mut agent, true);
         journal
@@ -2005,6 +2095,9 @@ pub async fn run(cli: Cli, config: Config) -> anyhow::Result<()> {
         for notice in crate::background::MANAGER.notices(&session.snapshot().metadata.id) {
             renderer.notice(&notice);
         }
+        for notice in crate::reasoning_cache::take_notices() {
+            renderer.notice(&notice);
+        }
         prompt_open();
         // Anything typed while the model was working was consumed by the key
         // watcher; put it back so type-ahead survives.
@@ -2120,7 +2213,7 @@ pub async fn run(cli: Cli, config: Config) -> anyhow::Result<()> {
                     let mut next = crate::sessions::resume_config(&journal.snapshot().metadata)?;
                     next.persona = prompts.resolve_persona(&next.persona).to_owned();
                     let next_skills = crate::skills::Skills::startup(&next);
-                    let (mut next_agent, model) = build_agent(&next, &prompts, &next_skills, CancellationToken::new()).await?;
+                    let (mut next_agent, model) = build_agent(&mut next, &prompts, &next_skills, CancellationToken::new()).await?;
                     journal.attach(&mut next_agent, true);
                     journal.sync(&next_agent, &next, &model)?;
                     Ok(Some((journal, next, next_skills, next_agent, model)))
@@ -2174,7 +2267,7 @@ pub async fn run(cli: Cli, config: Config) -> anyhow::Result<()> {
                     next_config.api_key = fresh.api_key;
                     next_config.model = new_model;
                     next_config.persona = prompts.resolve_persona(&next_config.persona).to_owned();
-                    if rebuild_agent(&mut agent, &mut current_model, &next_config, &mut is_first, &mut renderer, &prompts, &skills, &session).await {
+                    if rebuild_agent(&mut agent, &mut current_model, &mut next_config, &mut is_first, &mut renderer, &prompts, &skills, &session).await {
                         config = next_config;
                         render::set_thinking_visible(config.show_thinking);
                         status::reset_tokens();
@@ -2187,7 +2280,7 @@ pub async fn run(cli: Cli, config: Config) -> anyhow::Result<()> {
                     match source.with_local_profile(&name, &fresh) {
                         Ok(mut next_config) => {
                             next_config.persona = prompts.resolve_persona(&next_config.persona).to_owned();
-                            if rebuild_agent(&mut agent, &mut current_model, &next_config, &mut is_first, &mut renderer, &prompts, &skills, &session).await {
+                            if rebuild_agent(&mut agent, &mut current_model, &mut next_config, &mut is_first, &mut renderer, &prompts, &skills, &session).await {
                                 config = next_config;
                                 render::set_thinking_visible(config.show_thinking);
                                 status::reset_tokens();
@@ -2239,7 +2332,8 @@ pub async fn run(cli: Cli, config: Config) -> anyhow::Result<()> {
                             renderer.notice("Cancelled");
                             continue;
                         };
-                        remember_reasoning(&mut next_config, effort);
+                        let model = next_config.model.clone();
+                        remember_reasoning(&mut next_config, &model, effort);
                     } else {
                         renderer.error(&format!(
                             "Unknown cloud '{}'. Available: {}. Add [cloud.{}] to ~/.config/mycli/config.toml",
@@ -2254,7 +2348,7 @@ pub async fn run(cli: Cli, config: Config) -> anyhow::Result<()> {
                         agent.set_reasoning_effort(next_config.reasoning_effort.clone());
                         config = next_config;
                         renderer.notice(&format!("reasoning effort → {}", config.reasoning_effort.as_deref().unwrap_or("default")));
-                    } else if rebuild_agent(&mut agent, &mut current_model, &next_config, &mut is_first, &mut renderer, &prompts, &skills, &session).await {
+                    } else if rebuild_agent(&mut agent, &mut current_model, &mut next_config, &mut is_first, &mut renderer, &prompts, &skills, &session).await {
                         config = next_config;
                         render::set_thinking_visible(config.show_thinking);
                         status::reset_tokens();
@@ -2263,14 +2357,14 @@ pub async fn run(cli: Cli, config: Config) -> anyhow::Result<()> {
                 CommandResult::SwitchTier(tier) => {
                     let mut next_config = config.clone();
                     next_config.tool_tier = tier;
-                    if rebuild_agent(&mut agent, &mut current_model, &next_config, &mut is_first, &mut renderer, &prompts, &skills, &session).await {
+                    if rebuild_agent(&mut agent, &mut current_model, &mut next_config, &mut is_first, &mut renderer, &prompts, &skills, &session).await {
                         config = next_config;
                     }
                 }
                 CommandResult::SwitchPersona(persona) => {
                     let mut next_config = config.clone();
                     next_config.persona = persona;
-                    if rebuild_agent(&mut agent, &mut current_model, &next_config, &mut is_first, &mut renderer, &prompts, &skills, &session).await {
+                    if rebuild_agent(&mut agent, &mut current_model, &mut next_config, &mut is_first, &mut renderer, &prompts, &skills, &session).await {
                         config = next_config;
                         renderer.notice(&format!("persona → {}", config.persona));
                     }
@@ -2329,7 +2423,7 @@ pub async fn run(cli: Cli, config: Config) -> anyhow::Result<()> {
                         Ok(next_prompts) => {
                             let mut next_config = config.clone();
                             next_config.persona = next_prompts.resolve_persona(&config.persona).to_owned();
-                            if rebuild_agent(&mut agent, &mut current_model, &next_config, &mut is_first, &mut renderer, &next_prompts, &skills, &session).await {
+                            if rebuild_agent(&mut agent, &mut current_model, &mut next_config, &mut is_first, &mut renderer, &next_prompts, &skills, &session).await {
                                 prompts = next_prompts;
                                 config = next_config;
                                 renderer.notice("Prompts reloaded; conversation reset (same as persona switching).");
@@ -2341,9 +2435,16 @@ pub async fn run(cli: Cli, config: Config) -> anyhow::Result<()> {
                 CommandResult::Thinking(arg) => {
                     apply_thinking_command(&arg, &mut renderer, &mut agent, &config)
                 }
+                CommandResult::Reasoning(arg) if arg.starts_with("discover") || arg.starts_with("preset") => {
+                    if let Some(effort) = reasoning_subcommand(&arg, &config, &current_model, &mut renderer) {
+                        agent.set_reasoning_effort(effort.clone());
+                        remember_reasoning(&mut config, &current_model, effort);
+                        renderer.notice(&format!("reasoning effort → {}", config.reasoning_effort.as_deref().unwrap_or("default")));
+                    }
+                }
                 CommandResult::Reasoning(arg) => {
                     if arg != "default" && is_local_provider(&config) && config.reasoning_choices(&current_model).is_empty() {
-                        renderer.notice("No reasoning levels configured for this model. Set reasoning_levels in its local profile, or use /thinking on|off where supported.");
+                        renderer.notice(&no_levels_notice(&current_model));
                         continue;
                     }
                     let effort = if arg.is_empty() {
@@ -2363,7 +2464,7 @@ pub async fn run(cli: Cli, config: Config) -> anyhow::Result<()> {
                         Some(arg)
                     };
                     agent.set_reasoning_effort(effort.clone());
-                    remember_reasoning(&mut config, effort);
+                    remember_reasoning(&mut config, &current_model, effort);
                     renderer.notice(&format!("reasoning effort → {}", config.reasoning_effort.as_deref().unwrap_or("default")));
                 }
                 CommandResult::LaunchBenchmark(args) => launch_benchmark(&args, &mut renderer),

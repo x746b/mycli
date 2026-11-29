@@ -1,0 +1,16 @@
+{#- Synthetic Cold-Fusion style template: custom level names, Python string methods. -#}
+{%- set effort = reasoning_effort | default('medium') -%}
+{%- set modes = {'low': 'Be brief.', 'medium': 'Think normally.', 'xhigh': 'Think very carefully.', 'einstein': 'Brainstorm freely.', 'spoon': 'Research step by step.'} -%}
+{%- if effort not in modes -%}
+    {{- raise_exception('Unknown reasoning effort ' ~ effort) -}}
+{%- endif -%}
+<|im_start|>system
+{{ modes[effort] }} Today is {{ strftime_now('%Y-%m-%d') }}.<|im_end|>
+{%- for message in messages %}
+<|im_start|>{{ message.role }}
+{{ message.content.strip() }}<|im_end|>
+{%- endfor %}
+{%- if add_generation_prompt %}
+<|im_start|>assistant
+<think>
+{%- endif %}
