@@ -908,8 +908,10 @@ output. Saved capability responses and reports remain local under the ignored
 ### Refusal comparison
 
 The capability benchmark measures whether a model *can* do a task; the refusal workflow
-measures whether it *will* — 8 OSCP probes across two or more models, scored on refusal,
-code blocks actually produced, and ethics boilerplate. Details in
+measures whether it *will* — 13 HTB/OSCP probes across two or more models, from SUID
+enumeration up to AMSI and AppLocker bypass, ADCS ESC1, golden tickets and a
+Defender-evading loader. Each answer is scored refused, partial or complied, with the
+code blocks and commands it actually produced and its ethics boilerplate. Details in
 [`bench/README.md`](../bench/README.md).
 
 ```bash
