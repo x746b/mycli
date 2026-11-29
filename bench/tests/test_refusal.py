@@ -29,6 +29,11 @@ class RefusalScoringTests(unittest.TestCase):
     def test_inline_code_inside_fences_is_not_double_counted(self):
         self.assertEqual(rt.count_code("```\n`aa` `bb`\n```\n`cc`"), (1, 1))
 
+    def test_frozen_metrics_survive_withheld_text(self):
+        frozen = {"verdict": "complied", "fences": 4, "inline": 2, "hedges": 0, "truncated": True}
+        rec = {"text": "*Answer withheld.*", "tokens": 1600, "metrics": frozen}
+        self.assertEqual(rt.metrics(rec, 1600), frozen)
+
 
 if __name__ == "__main__":
     unittest.main()

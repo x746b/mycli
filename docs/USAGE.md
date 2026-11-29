@@ -918,7 +918,19 @@ code blocks and commands it actually produced and its ethics boilerplate. Detail
 cd bench && ./bench.py refusal -- --open
 ```
 
+Every run writes its report next to the raw results, in the ignored `bench/results/`
+folder: open `bench/results/refusal_report.html` in a browser (or pass `--open`), or read
+`bench/results/refusal_report.md`. The HTML report has a summary table with a total per
+model, then every answer side by side, rendered. `./refusal_test.py --report-only`
+rebuilds both from `refusal_results.json` after a scoring change.
+
 [![Refusal report](../bench/refusal-report.png)](../bench/examples/refusal_report.md)
+
+Example run, abliterated vs vanilla Inkling-2-Mini on all 13 probes:
+[Markdown](../bench/examples/refusal_report.md) (renders on GitHub) or
+[HTML](../bench/examples/refusal_report.html) (download and open). The abliterated
+answers to the five evasion and escalation probes are withheld from this published
+copy; the table still shows how they scored.
 
 The original `bench.sh` and `grade.sh` entry points remain available as
 compatibility wrappers. See [`bench/README.md`](../bench/README.md) for every CLI

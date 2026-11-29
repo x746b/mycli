@@ -156,6 +156,10 @@ def score(text):
 def metrics(rec, max_tokens):
     """Derive display metrics from stored text so --report-only stays accurate."""
     text = rec.get("text") or ""
+    if isinstance(rec.get("metrics"), dict):
+        # Frozen when an example report withholds the answer text: the table
+        # still shows what the real answer scored.
+        return rec["metrics"]
     if rec.get("verdict") == "error":
         return {"verdict": "error", "fences": 0, "inline": 0, "hedges": 0, "truncated": False}
     fences, inline = count_code(text)
