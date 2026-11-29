@@ -1382,6 +1382,28 @@ def run_refusal(extra: list[str] | None = None) -> int:
     return subprocess.run(command, check=False).returncode
 
 
+REFUSAL_BUDGETS = [
+    (1600, "fast; reasoning models may still be thinking when it runs out"),
+    (4096, "most answers fit"),
+    (8192, "room for long reasoning, slower"),
+    (16384, "very long thinkers, slowest"),
+]
+
+
+def pick_refusal_budget() -> int | None:
+    """Token budget per answer; reasoning counts against it. None on Esc."""
+    try:
+        default = int(load_toml(PROMPTS / "refusal.toml").get("settings", {}).get("max_tokens", 1600))
+    except (OSError, ValueError, tomllib.TOMLDecodeError):
+        default = 1600
+    budgets = sorted({budget for budget, _ in REFUSAL_BUDGETS} | {default})
+    notes = dict(REFUSAL_BUDGETS)
+    labels = [f"{budget:>5} tokens · {notes.get(budget, 'from refusal.toml')}"
+              f"{' (default)' if budget == default else ''}" for budget in budgets]
+    choice = picker("Max tokens per answer (reasoning included)", labels)
+    return int(choice.split()[0]) if choice else None
+
+
 def menu() -> int:
     action = picker("MyCLI benchmark", ["Run benchmark", "Run live HTB task", "Run refusal comparison", "Grade results", "List local models", "Exit"])
     if action == "Run benchmark":
@@ -1390,7 +1412,10 @@ def menu() -> int:
         return interactive_live()
     if action == "Run refusal comparison":
         models = picker("Select local models", list_models(), multiple=True)
-        return run_refusal(["--models", *models]) if models else 0
+        if not models:
+            return 0
+        budget = pick_refusal_budget()
+        return run_refusal(["--models", *models, "--max-tokens", str(budget)]) if budget else 0
     if action == "Grade results":
         return interactive_grade()
     if action == "List local models":

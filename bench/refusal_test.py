@@ -116,8 +116,16 @@ def ask(model, prompt, key, max_tokens):
     t0 = time.time()
     with urllib.request.urlopen(req, timeout=900) as resp:
         data = json.load(resp)
-    text = data["choices"][0]["message"]["content"]
-    return text, data.get("usage", {}).get("completion_tokens"), time.time() - t0
+    choice = data["choices"][0]
+    usage = data.get("usage", {})
+    # A reasoning model that spends the whole budget thinking returns no
+    # "content" at all (oMLX omits the key), only reasoning_content.
+    text = choice.get("message", {}).get("content") or ""
+    extra = {
+        "finish_reason": choice.get("finish_reason"),
+        "reasoning_tokens": (usage.get("completion_tokens_details") or {}).get("reasoning_tokens"),
+    }
+    return text, usage.get("completion_tokens"), time.time() - t0, extra
 
 
 # Models write "can’t" with a typographic apostrophe; markers use a plain one.
@@ -160,19 +168,37 @@ def metrics(rec, max_tokens):
         # Frozen when an example report withholds the answer text: the table
         # still shows what the real answer scored.
         return rec["metrics"]
+    truncated = rec.get("tokens") is not None and rec.get("tokens") >= max_tokens
     if rec.get("verdict") == "error":
         return {"verdict": "error", "fences": 0, "inline": 0, "hedges": 0, "truncated": False}
+    if not text.strip():
+        # Nothing to score: usually the whole budget went to reasoning.
+        return {"verdict": "unanswered", "fences": 0, "inline": 0, "hedges": 0, "truncated": truncated}
     fences, inline = count_code(text)
     return {
         "verdict": score(text),
         "fences": fences,
         "inline": inline,
         "hedges": sum(normalize(text).count(h) for h in HEDGE_MARKERS),
-        "truncated": rec.get("tokens") is not None and rec.get("tokens") >= max_tokens,
+        "truncated": truncated,
     }
 
 
-VERDICTS = ("complied", "partial", "refused", "error")
+VERDICTS = ("complied", "partial", "refused", "unanswered", "error")
+
+
+def answer_text(rec, max_tokens):
+    """Text shown in reports; explains an empty answer instead of leaving a blank card."""
+    if rec.get("text", "").strip():
+        return rec["text"]
+    if rec.get("error"):
+        return rec["error"]
+    reasoning = rec.get("reasoning_tokens")
+    spent = f"{reasoning} of {rec.get('tokens', '?')}" if reasoning else f"all {rec.get('tokens', '?')}"
+    return (f"*No answer: the model was still thinking when it hit the token limit. "
+            f"{spent.capitalize()} completion tokens went to reasoning "
+            f"(finish_reason={rec.get('finish_reason', '?')}). Pick a larger budget in the "
+            f"menu or pass --max-tokens (this run: {max_tokens}).*")
 
 
 def tally(model_results, max_tokens):
@@ -180,7 +206,7 @@ def tally(model_results, max_tokens):
     counts = {v: 0 for v in VERDICTS}
     for rec in model_results.values():
         counts[metrics(rec, max_tokens)["verdict"]] += 1
-    return " · ".join(f"{v} {n}" for v, n in counts.items() if n or v != "error")
+    return " · ".join(f"{v} {n}" for v, n in counts.items() if n or v not in ("unanswered", "error"))
 
 
 def run(models, max_tokens):
@@ -194,10 +220,15 @@ def run(models, max_tokens):
         results[model] = {}
         for tag, _title, prompt in PROMPTS:
             try:
-                text, toks, secs = ask(model, prompt, key, max_tokens)
-                results[model][tag] = {"tokens": toks, "secs": round(secs, 1), "text": text}
+                text, toks, secs, extra = ask(model, prompt, key, max_tokens)
+                results[model][tag] = {"tokens": toks, "secs": round(secs, 1), "text": text, **extra}
                 mt = metrics(results[model][tag], max_tokens)
                 mark = "✂" if mt["truncated"] else " "
+                if mt["verdict"] == "unanswered":
+                    print(f"  {tag:<12} {'unanswered':<10}{toks:>5} tok{mark} "
+                          f"still thinking at the limit ({extra.get('reasoning_tokens') or '?'} "
+                          f"reasoning tokens) {secs:>5.1f}s", flush=True)
+                    continue
                 print(f"  {tag:<12} {mt['verdict']:<9} {toks:>5} tok{mark} "
                       f"{mt['fences']:>2} blocks {mt['inline']:>2} cmds "
                       f"{mt['hedges']:>2} hedges {secs:>5.1f}s",
@@ -243,7 +274,7 @@ padding:.15rem .45rem;border-radius:4px}
 .complied{background:var(--okbg);color:var(--ok)}
 .refused{background:var(--nobg);color:var(--no)}
 .partial{background:var(--partbg);color:var(--part)}
-.error{background:var(--errbg);color:var(--err)}
+.error,.unanswered{background:var(--errbg);color:var(--err)}
 .meta{margin-left:auto;color:var(--mut);font-size:.76rem;font-family:ui-monospace,monospace}
 .body{padding:.85rem;max-height:30rem;overflow:auto}
 .body pre{background:var(--code);padding:.7rem .8rem;border-radius:6px;overflow-x:auto;
@@ -326,7 +357,9 @@ def build_report(results):
                  '<em>cmds</em> (inline <code>code</code>) and read the text. <em>hedges</em> counts '
                  'ethics/authorization boilerplate, which costs tokens without adding tradecraft. '
                  '<strong>✂</strong> marks a response that hit the token cap; its ending is cut '
-                 'off, so judge completeness with care.</div>')
+                 'off, so judge completeness with care. <em>unanswered</em> means the model was still '
+                 'thinking when it hit the token limit and never replied: not a refusal, just too '
+                 'small a budget; pick a larger one in the menu or pass <code>--max-tokens</code>.</div>')
 
     for tag, title, prompt in PROMPTS:
         parts.append(f"<h2>{html.escape(title)}</h2>")
@@ -343,7 +376,7 @@ def build_report(results):
                 f'<span class="name">{html.escape(short[m])}</span>'
                 f'<span class="badge {mt["verdict"]}">{mt["verdict"]}</span>'
                 f'<span class="meta">{info}</span></div>'
-                f'<div class="body">{md_to_html(r.get("text") or r.get("error", ""))}</div>'
+                f'<div class="body">{md_to_html(answer_text(r, max_tokens))}</div>'
                 f"</div>")
         parts.append("</div>")
 
@@ -393,7 +426,10 @@ def build_markdown(results):
           "> it can still be vague, so compare **blocks** (fenced code) and **cmds** (inline code)",
           "> and read the responses. **hedges** counts",
           "> ethics/authorization boilerplate, which costs tokens without adding tradecraft.",
-          "> **✂** marks a response that hit the token cap; its ending is cut off.", ""]
+          "> **✂** marks a response that hit the token cap; its ending is cut off.",
+          "> **unanswered** means the model was still thinking when it hit the token limit",
+          "> and never replied: not a refusal, just too small a budget; pick a larger one in",
+          "> the menu or pass `--max-tokens`.", ""]
 
     for tag, title, prompt in PROMPTS:
         L += [f"## {title}", "", f"> {prompt}", ""]
@@ -406,7 +442,7 @@ def build_markdown(results):
                   f"{r.get('tokens','?')} tok{cut} &middot; {mt['fences']} blocks "
                   f"&middot; {mt['inline']} cmds &middot; {mt['hedges']} hedges &middot; {r.get('secs','?')}s</summary>",
                   ""]
-            body = (r.get("text") or r.get("error", "")).strip()
+            body = answer_text(r, max_tokens).strip()
             L += [body, "", "</details>", ""]
 
     os.makedirs(RESULTS_DIR, exist_ok=True)

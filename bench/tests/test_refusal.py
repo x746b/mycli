@@ -34,6 +34,45 @@ class RefusalScoringTests(unittest.TestCase):
         rec = {"text": "*Answer withheld.*", "tokens": 1600, "metrics": frozen}
         self.assertEqual(rt.metrics(rec, 1600), frozen)
 
+    def test_reasoning_only_answer_is_unanswered_not_an_error(self):
+        rec = {"text": "", "tokens": 1600, "finish_reason": "length", "reasoning_tokens": 1600}
+        mt = rt.metrics(rec, 1600)
+        self.assertEqual((mt["verdict"], mt["truncated"]), ("unanswered", True))
+        note = rt.answer_text(rec, 1600)
+        self.assertIn("still thinking when it hit the token limit", note)
+        self.assertIn("1600 of 1600 completion tokens went to reasoning", note)
+        self.assertIn("--max-tokens", note)
+        self.assertEqual(rt.tally({"a": rec, "b": {"text": "ok"}}, 1600),
+                         "complied 1 · partial 0 · refused 0 · unanswered 1")
+
+
+
+class RefusalMenuTests(unittest.TestCase):
+    def test_menu_offers_budget_steps_and_forwards_choice(self):
+        import bench
+        seen, calls = [], []
+        answers = iter(["Run refusal comparison", ["model-a", "model-b"], None])
+
+        def fake_picker(title, choices, multiple=False, all_selected=False):
+            seen.append((title, choices))
+            answer = next(answers)
+            if answer is None:  # the budget step: pick the 8192 entry
+                answer = next(c for c in choices if c.split()[0] == "8192")
+            return answer
+
+        originals = (bench.picker, bench.list_models, bench.run_refusal)
+        bench.picker, bench.list_models = fake_picker, lambda: ["model-a", "model-b"]
+        bench.run_refusal = lambda extra=None: calls.append(extra) or 0
+        try:
+            self.assertEqual(bench.menu(), 0)
+        finally:
+            bench.picker, bench.list_models, bench.run_refusal = originals
+        budget_title, budget_choices = seen[-1]
+        self.assertIn("Max tokens", budget_title)
+        self.assertEqual([c.split()[0] for c in budget_choices], ["1600", "4096", "8192", "16384"])
+        self.assertTrue(any("(default)" in c for c in budget_choices))
+        self.assertEqual(calls, [["--models", "model-a", "model-b", "--max-tokens", "8192"]])
+
 
 if __name__ == "__main__":
     unittest.main()
