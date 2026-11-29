@@ -183,11 +183,20 @@ fn today() -> String {
     chrono::Local::now().format("%Y-%m-%d").to_string()
 }
 
-/// Read the template for `model`; `None` when it cannot be found.
-fn template_for(base_url: &str, api_key: &str, model: &str, dir: Option<PathBuf>) -> Result<discovery::ChatTemplate, String> {
-    let dir = dir.or_else(|| discovery::locate(base_url, api_key, model))
+/// Where oMLX keeps the model and how to reach it.
+#[derive(Clone, Copy)]
+pub struct Server<'a> {
+    pub base_url: &'a str,
+    pub api_key: &'a str,
+    /// `omlx_ssh`: read templates over ssh when the folder is not local.
+    pub ssh: Option<&'a str>,
+}
+
+/// Read the template for `model`.
+fn template_for(server: Server, model: &str, dir: Option<PathBuf>) -> Result<discovery::ChatTemplate, String> {
+    let dir = dir.or_else(|| discovery::locate(server.base_url, server.api_key, model))
         .ok_or_else(|| "model folder not found (admin API and ~/.omlx/settings.json)".to_string())?;
-    discovery::load_template(&dir)
+    discovery::load_templates(&[dir], server.ssh).pop().unwrap_or_else(|| Err("not loaded".into()))
 }
 
 fn store(model: &str, found: Discovered) -> Discovered {
@@ -204,11 +213,11 @@ fn store(model: &str, found: Discovered) -> Discovered {
 
 /// Discover `model` unless its cached entry matches the current template.
 /// Blocking (HTTP + file reads): call off the async runtime.
-pub fn ensure(base_url: &str, api_key: &str, model: &str) {
+pub fn ensure(server: Server, model: &str) {
     if STATE.lock().is_none() || model.is_empty() || model == "auto" {
         return;
     }
-    match template_for(base_url, api_key, model, None) {
+    match template_for(server, model, None) {
         Ok(template) => {
             let sha = template.sha256();
             if entry(model).is_some_and(|e| e.template_sha256 == sha) {
@@ -221,12 +230,17 @@ pub fn ensure(base_url: &str, api_key: &str, model: &str) {
 }
 
 /// Discover again regardless of the cache. Blocking.
-pub fn discover(base_url: &str, api_key: &str, model: &str) -> Discovered {
-    discover_in(base_url, api_key, model, None)
+pub fn discover(server: Server, model: &str) -> Discovered {
+    let found = match template_for(server, model, None) {
+        Ok(template) => discovery::discover(&template),
+        Err(e) => Discovered::not_found(e),
+    };
+    store(model, found)
 }
 
-fn discover_in(base_url: &str, api_key: &str, model: &str, dir: Option<PathBuf>) -> Discovered {
-    let found = match template_for(base_url, api_key, model, dir) {
+#[cfg(test)]
+fn discover_in(model: &str, dir: PathBuf) -> Discovered {
+    let found = match discovery::load_template(&dir) {
         Ok(template) => discovery::discover(&template),
         Err(e) => Discovered::not_found(e),
     };
@@ -234,13 +248,19 @@ fn discover_in(base_url: &str, api_key: &str, model: &str, dir: Option<PathBuf>)
 }
 
 /// Discover every model oMLX lists. Blocking.
-pub fn discover_all(base_url: &str, api_key: &str) -> anyhow::Result<Vec<(String, Discovered)>> {
-    let models = discovery::locate_all(base_url, api_key).ok_or_else(|| anyhow::anyhow!(
-        "could not list models from {}/admin/api/models", base_url.trim_end_matches('/').trim_end_matches("/v1")
+pub fn discover_all(server: Server) -> anyhow::Result<Vec<(String, Discovered)>> {
+    let models = discovery::locate_all(server.base_url, server.api_key).ok_or_else(|| anyhow::anyhow!(
+        "could not list models from {}/admin/api/models", server.base_url.trim_end_matches('/').trim_end_matches("/v1")
     ))?;
-    Ok(models.into_iter().map(|(id, dir)| {
-        let found = discover_in(base_url, api_key, &id, Some(dir));
-        (id, found)
+    // One batch, so remote folders cost a single ssh connection.
+    let dirs: Vec<PathBuf> = models.iter().map(|(_, dir)| dir.clone()).collect();
+    let templates = discovery::load_templates(&dirs, server.ssh);
+    Ok(models.into_iter().zip(templates).map(|((id, _), template)| {
+        let found = match template {
+            Ok(template) => discovery::discover(&template),
+            Err(e) => Discovered::not_found(e),
+        };
+        (id.clone(), store(&id, found))
     }).collect())
 }
 
@@ -371,13 +391,13 @@ mod tests {
         let path = dir.path().join("reasoning.toml");
         init_at(path.clone());
         let model = "Test_Inkling-discovery";
-        let found = discover_in("http://127.0.0.1:1/v1", "", model, Some(model_dir.clone()));
+        let found = discover_in(model, model_dir.clone());
         assert_eq!(found.status, Status::Ok);
         assert_eq!(levels(model).unwrap().len(), 7);
         set_preset(model, Some("low")).unwrap();
         assert_eq!(CacheFile::load(&path).unwrap().models[model].preset.as_deref(), Some("low"));
         // Rediscovery with an unchanged template keeps the preset.
-        discover_in("", "", model, Some(model_dir));
+        discover_in(model, model_dir);
         assert_eq!(preset(model).as_deref(), Some("low"));
 
         // Precedence: profile list, then discovered, then built-in; cloud never discovered.

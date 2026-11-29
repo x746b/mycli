@@ -334,11 +334,16 @@ fn read_json(path: &Path) -> Option<serde_json::Value> {
     serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
 }
 
-/// First of `chat_template.jinja`, `chat_template.json`, `tokenizer_config.json`.
-pub fn load_template(dir: &Path) -> Result<ChatTemplate, String> {
-    let tokenizer = read_json(&dir.join("tokenizer_config.json"));
-    let source = std::fs::read_to_string(dir.join("chat_template.jinja")).ok()
-        .or_else(|| template_field(read_json(&dir.join("chat_template.json"))?.get("chat_template")))
+/// Files a template can come from, in lookup order.
+pub const TEMPLATE_FILES: &[&str] = &["chat_template.jinja", "chat_template.json", "tokenizer_config.json"];
+
+/// First of `chat_template.jinja`, `chat_template.json`, `tokenizer_config.json`,
+/// read through `read` (local disk or a batch fetched over ssh).
+fn template_from(read: impl Fn(&str) -> Option<String>, dir: &Path) -> Result<ChatTemplate, String> {
+    let json = |name: &str| read(name).and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
+    let tokenizer = json("tokenizer_config.json");
+    let source = read("chat_template.jinja")
+        .or_else(|| template_field(json("chat_template.json")?.get("chat_template")))
         .or_else(|| template_field(tokenizer.as_ref()?.get("chat_template")))
         .ok_or_else(|| format!("no chat template in {}", dir.display()))?;
     Ok(ChatTemplate {
@@ -346,6 +351,119 @@ pub fn load_template(dir: &Path) -> Result<ChatTemplate, String> {
         bos_token: token_text(tokenizer.as_ref().and_then(|t| t.get("bos_token"))),
         eos_token: token_text(tokenizer.as_ref().and_then(|t| t.get("eos_token"))),
     })
+}
+
+pub fn load_template(dir: &Path) -> Result<ChatTemplate, String> {
+    template_from(|name| std::fs::read_to_string(dir.join(name)).ok(), dir)
+}
+
+// ─── Templates over ssh ─────────────────────────────────────────────────────
+//
+// When mycli reaches oMLX through a tunnel, the model folders oMLX reports
+// are on the other machine. One ssh call fetches every template file for any
+// number of folders; each file is framed by a header carrying its byte length,
+// so file contents can never be mistaken for a header.
+
+const FRAME: &str = "@@MYCLI-FILE";
+
+fn shell_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+/// POSIX sh script printing `@@MYCLI-FILE <dir index> <name> <bytes>` then the
+/// file's bytes, for each template file that exists.
+pub fn fetch_script(dirs: &[PathBuf]) -> String {
+    let mut script = String::from("cat_file() { if [ -f \"$1/$3\" ]; then n=$(wc -c < \"$1/$3\" | tr -d ' '); printf '\\n");
+    script.push_str(FRAME);
+    script.push_str(" %s %s %s\\n' \"$2\" \"$3\" \"$n\"; cat \"$1/$3\"; fi; }\n");
+    for (i, dir) in dirs.iter().enumerate() {
+        for name in TEMPLATE_FILES {
+            script.push_str(&format!("cat_file {} {i} {name}\n", shell_quote(&dir.to_string_lossy())));
+        }
+    }
+    script
+}
+
+/// Parse `fetch_script` output into (dir index, file name) -> contents.
+pub fn parse_fetch(output: &[u8]) -> HashMap<(usize, String), String> {
+    let mut files = HashMap::new();
+    let header = format!("\n{FRAME} ");
+    let mut rest = output;
+    while let Some(at) = find(rest, header.as_bytes()) {
+        rest = &rest[at + header.len()..];
+        let Some(eol) = rest.iter().position(|b| *b == b'\n') else { break };
+        let line = String::from_utf8_lossy(&rest[..eol]).to_string();
+        rest = &rest[eol + 1..];
+        let mut parts = line.split(' ');
+        let (Some(index), Some(name), Some(len)) = (parts.next(), parts.next(), parts.next()) else { break };
+        let (Ok(index), Ok(len)) = (index.parse::<usize>(), len.parse::<usize>()) else { break };
+        if len > rest.len() {
+            break;
+        }
+        files.insert((index, name.to_string()), String::from_utf8_lossy(&rest[..len]).into_owned());
+        rest = &rest[len..];
+    }
+    files
+}
+
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// Read the templates of `dirs` on `host` with one ssh call. Blocking.
+/// Fails without prompting when key login is not set up (BatchMode).
+pub fn load_templates_ssh(host: &str, dirs: &[PathBuf]) -> Result<Vec<Result<ChatTemplate, String>>, String> {
+    if host.is_empty() || host.starts_with('-') || host.contains(char::is_whitespace) {
+        return Err(format!("invalid omlx_ssh '{host}': use user@host"));
+    }
+    let output = std::process::Command::new("ssh")
+        .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "--", host, "sh", "-s"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .and_then(|mut child| {
+            use std::io::Write;
+            child.stdin.take().expect("piped").write_all(fetch_script(dirs).as_bytes())?;
+            child.wait_with_output()
+        })
+        .map_err(|e| format!("could not run ssh: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("ssh {host} failed: {}", stderr.trim().lines().last().unwrap_or("no output")));
+    }
+    let files = parse_fetch(&output.stdout);
+    Ok(dirs.iter().enumerate().map(|(i, dir)| {
+        let found = |name: &str| files.get(&(i, name.to_string())).cloned();
+        template_from(found, dir).map_err(|e| format!("{e} on {host}"))
+    }).collect())
+}
+
+/// Templates for `dirs`: from local disk when the folder is here, else over
+/// ssh when `ssh` is set. Blocking.
+pub fn load_templates(dirs: &[PathBuf], ssh: Option<&str>) -> Vec<Result<ChatTemplate, String>> {
+    let mut results: Vec<Option<Result<ChatTemplate, String>>> = dirs.iter()
+        .map(|dir| dir.is_dir().then(|| load_template(dir)))
+        .collect();
+    let remote: Vec<usize> = (0..dirs.len()).filter(|&i| results[i].is_none()).collect();
+    if !remote.is_empty() {
+        match ssh.filter(|h| !h.trim().is_empty()) {
+            Some(host) => {
+                let remote_dirs: Vec<PathBuf> = remote.iter().map(|&i| dirs[i].clone()).collect();
+                match load_templates_ssh(host.trim(), &remote_dirs) {
+                    Ok(found) => for (&i, result) in remote.iter().zip(found) { results[i] = Some(result); },
+                    Err(e) => for &i in &remote { results[i] = Some(Err(e.clone())); },
+                }
+            }
+            None => for &i in &remote {
+                results[i] = Some(Err(format!(
+                    "{} is not on this machine (oMLX runs elsewhere?): set omlx_ssh = \"user@host\" in the global config.toml, or copy reasoning.toml from the oMLX host",
+                    dirs[i].display()
+                )));
+            },
+        }
+    }
+    results.into_iter().map(|r| r.unwrap_or_else(|| Err("not loaded".into()))).collect()
 }
 
 /// oMLX root (without `/v1`) for a `base_url`.
@@ -564,6 +682,50 @@ mod tests {
         assert_eq!(find_model_dir(&roots, "Org_Model-oQ8e"), Some(models.join("llms/Org_Model-oQ8e")));
         assert_eq!(find_model_dir(&roots, "Flint-Mix"), Some(omlx.join("gguf/Flint-Mix-45aa9b2eb863")));
         assert_eq!(find_model_dir(&roots, "Org_Model"), None);
+    }
+
+    /// Everything but the ssh transport: the same script through a local sh.
+    #[test]
+    fn fetch_script_round_trips_files_through_sh() {
+        let root = tempfile::tempdir().unwrap();
+        let a = root.path().join("it's model A");
+        let b = root.path().join("model-b");
+        let c = root.path().join("missing");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        // Contents that look like a frame header must not split the file.
+        let tricky = "line\n@@MYCLI-FILE 9 x 1\n{{ bos_token }}ünïcode\n";
+        std::fs::write(a.join("chat_template.jinja"), tricky).unwrap();
+        std::fs::write(a.join("tokenizer_config.json"), r#"{"bos_token": "<s>"}"#).unwrap();
+        std::fs::write(b.join("tokenizer_config.json"), r#"{"chat_template": [{"name": "default", "template": "D"}], "eos_token": {"content": "</s>"}}"#).unwrap();
+        let dirs = vec![a.clone(), b.clone(), c.clone()];
+        let mut child = std::process::Command::new("sh").arg("-s")
+            .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped())
+            .spawn().unwrap();
+        use std::io::Write;
+        child.stdin.take().unwrap().write_all(fetch_script(&dirs).as_bytes()).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        let files = parse_fetch(&output.stdout);
+        assert_eq!(files.len(), 3);
+        assert_eq!(files[&(0, "chat_template.jinja".to_string())], tricky);
+        let t = template_from(|n| files.get(&(1, n.to_string())).cloned(), &b).unwrap();
+        assert_eq!((t.source.as_str(), t.eos_token.as_str()), ("D", "</s>"));
+        assert!(template_from(|n| files.get(&(2, n.to_string())).cloned(), &c).is_err());
+    }
+
+    #[test]
+    fn remote_folders_without_ssh_explain_what_to_do() {
+        let here = tempfile::tempdir().unwrap();
+        std::fs::write(here.path().join("chat_template.jinja"), "T").unwrap();
+        let elsewhere = PathBuf::from("/nonexistent/Users/someone/models/m");
+        let results = load_templates(&[here.path().to_path_buf(), elsewhere], None);
+        assert_eq!(results[0].as_ref().unwrap().source, "T");
+        let err = results[1].as_ref().unwrap_err();
+        assert!(err.contains("not on this machine") && err.contains("omlx_ssh"), "{err}");
+        for bad in ["", "-oProxyCommand=x", "user@host extra"] {
+            assert!(load_templates_ssh(bad, &[]).unwrap_err().contains("invalid omlx_ssh"));
+        }
     }
 
     #[test]

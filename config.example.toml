@@ -12,6 +12,10 @@ api_key = "omlx-xxxxxxxxxxxxxxxxxxxx"
 # Uncomment to override defaults:
 # base_url = "http://127.0.0.1:8000/v1"
 # model = ""              # empty = auto-detect first loaded model
+# omlx_ssh = "user@mac"   # oMLX on another machine (e.g. behind an SSH tunnel): read
+#                         # chat templates over ssh for /reasoning discovery. Needs
+#                         # key login (BatchMode). Global config only, ignored per project.
+#                         # Keep it above the first [table].
 # max_turns = 30
 # max_tokens = 16384
 # tool_tier = "auto"      # auto | simple | medium | full

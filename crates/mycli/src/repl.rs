@@ -495,7 +495,7 @@ fn build_provider(config: &Config) -> anyhow::Result<(OpenAi, String)> {
     // Discovery renders the model's chat template; cheap, and skipped when
     // the cached template hash still matches.
     if is_local {
-        off_runtime(|| crate::reasoning_cache::ensure(&config.base_url, &config.api_key, &model));
+        off_runtime(|| crate::reasoning_cache::ensure(reasoning_server(config), &model));
     }
     if let Some(levels) = config.reasoning_levels_for(&model) {
         builder = builder.reasoning_levels(levels);
@@ -788,6 +788,14 @@ fn build_tools(tier: &str, working_dir: &std::path::Path, skills: &crate::skills
     }
 
     tools
+}
+
+fn reasoning_server(config: &Config) -> crate::reasoning_cache::Server<'_> {
+    crate::reasoning_cache::Server {
+        base_url: &config.base_url,
+        api_key: &config.api_key,
+        ssh: config.omlx_ssh.as_deref(),
+    }
 }
 
 /// Starting effort: an explicit `reasoning_effort` (profile, config, CLI or
@@ -1849,14 +1857,14 @@ fn reasoning_subcommand(arg: &str, config: &Config, model: &str, renderer: &mut 
     }
     match sub {
         "discover" if rest == "all" => {
-            match off_runtime(|| crate::reasoning_cache::discover_all(&config.base_url, &config.api_key)) {
+            match off_runtime(|| crate::reasoning_cache::discover_all(reasoning_server(config))) {
                 Ok(rows) => eprint!("{}", crate::reasoning_cache::table(&rows)),
                 Err(e) => renderer.error(&format!("{e:#}")),
             }
             None
         }
         "discover" if rest.is_empty() => {
-            let found = off_runtime(|| crate::reasoning_cache::discover(&config.base_url, &config.api_key, model));
+            let found = off_runtime(|| crate::reasoning_cache::discover(reasoning_server(config), model));
             eprint!("{}", crate::reasoning_cache::table(&[(model.to_string(), found)]));
             if config.reasoning_levels.is_some() {
                 renderer.notice("This local profile sets reasoning_levels; they take precedence over the discovered levels.");

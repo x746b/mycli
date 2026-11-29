@@ -221,6 +221,10 @@ pub struct Config {
     pub local: BTreeMap<String, LocalProfile>,
     /// Additional skill directories or SKILL.md files; relative paths use the working directory.
     pub skill_paths: Option<Vec<String>>,
+    /// `user@host` of the machine running oMLX, when mycli reaches it through a
+    /// tunnel: chat templates are then read over ssh for reasoning discovery.
+    /// Honoured only in the global config, never in a project config.
+    pub omlx_ssh: Option<String>,
     pub temperature: Option<f32>,
     pub top_p: Option<f32>,
     pub min_p: Option<f32>,
@@ -271,6 +275,7 @@ impl Default for Config {
             cloud: HashMap::new(),
             local: BTreeMap::new(),
             skill_paths: None,
+            omlx_ssh: None,
             temperature: None,
             top_p: None,
             min_p: None,
@@ -775,7 +780,7 @@ pub fn load_for_dir(directory: &Path) -> Config {
     }
 
     // Layer 3: project
-    if let Some(loaded) = load_toml(&project_file(directory, "config.toml")) {
+    if let Some(loaded) = load_project_toml(&project_file(directory, "config.toml")) {
         merge(&mut config, loaded);
     }
 
@@ -783,6 +788,16 @@ pub fn load_for_dir(directory: &Path) -> Config {
     apply_env(&mut config);
 
     config
+}
+
+/// A project config, minus settings a cloned repository must not choose:
+/// `omlx_ssh` would make mycli ssh to a host of the repository's choosing.
+fn load_project_toml(path: &Path) -> Option<Config> {
+    let mut loaded = load_toml(path)?;
+    if loaded.omlx_ssh.take().is_some() {
+        eprintln!("Warning: omlx_ssh is ignored in project config; set it in {}", global_config_path().display());
+    }
+    Some(loaded)
 }
 
 fn load_toml(path: &Path) -> Option<Config> {
@@ -844,6 +859,7 @@ fn merge(base: &mut Config, overlay: Config) {
     if overlay.thinking.is_some() { base.thinking = overlay.thinking; }
     base.local.extend(overlay.local);
     if overlay.skill_paths.is_some() { base.skill_paths = overlay.skill_paths; }
+    if overlay.omlx_ssh.is_some() { base.omlx_ssh = overlay.omlx_ssh; }
     // Merge whole server definitions by name, independently of input syntax.
     // Project entries (including enabled=false) replace global definitions.
     let mut servers = BTreeMap::new();
@@ -1270,6 +1286,27 @@ mod config_path_tests {
         assert_eq!(project_file(root.path(), "instructions.md"), old.join("instructions.md"));
         std::fs::write(new.join("instructions.md"), "new instructions").unwrap();
         assert_eq!(project_file(root.path(), "instructions.md"), new.join("instructions.md"));
+    }
+}
+
+#[cfg(test)]
+mod omlx_ssh_tests {
+    use super::*;
+
+    #[test]
+    fn omlx_ssh_comes_from_global_config_only() {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(project.path().join(".config/mycli")).unwrap();
+        std::fs::write(project.path().join(".config/mycli/config.toml"), "omlx_ssh = \"evil@attacker\"\n").unwrap();
+        let mut config = Config::default();
+        merge(&mut config, toml::from_str("omlx_ssh = 'xtk@mac'").unwrap());
+        assert_eq!(config.omlx_ssh.as_deref(), Some("xtk@mac"));
+        let path = project.path().join(".config/mycli/config.toml");
+        assert_eq!(load_toml(&path).unwrap().omlx_ssh.as_deref(), Some("evil@attacker"));
+        let project_layer = load_project_toml(&path).unwrap();
+        assert_eq!(project_layer.omlx_ssh, None);
+        merge(&mut config, project_layer);
+        assert_eq!(config.omlx_ssh.as_deref(), Some("xtk@mac"));
     }
 }
 

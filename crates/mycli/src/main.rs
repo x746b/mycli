@@ -122,12 +122,13 @@ async fn main() -> anyhow::Result<()> {
     reasoning_cache::init();
     if let Some(model) = cli.discover_reasoning.clone() {
         anyhow::ensure!(cfg.is_local(), "--discover-reasoning reads local chat templates; select a local server, not --cloud");
-        let (base_url, api_key) = (cfg.base_url.clone(), cfg.api_key.clone());
+        let (base_url, api_key, ssh) = (cfg.base_url.clone(), cfg.api_key.clone(), cfg.omlx_ssh.clone());
         let rows = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            let server = reasoning_cache::Server { base_url: &base_url, api_key: &api_key, ssh: ssh.as_deref() };
             if model.is_empty() {
-                reasoning_cache::discover_all(&base_url, &api_key)
+                reasoning_cache::discover_all(server)
             } else {
-                Ok(vec![(model.clone(), reasoning_cache::discover(&base_url, &api_key, &model))])
+                Ok(vec![(model.clone(), reasoning_cache::discover(server, &model))])
             }
         }).await??;
         print!("{}", reasoning_cache::table(&rows));

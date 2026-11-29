@@ -313,9 +313,25 @@ To start a model at a level of your choice, run `/reasoning preset low` (or set
 `preset = "low"` in its `reasoning.toml` entry). The starting effort is, in order:
 `--reasoning`, `reasoning_effort` in config or the active profile, the preset, then
 the server default. The levels offered are, in order: a profile's `reasoning_levels`,
-the discovered levels, then the built-in list below. Discovery needs mycli to run on
-the oMLX machine; a template that fails to render only disables discovery for that
-model. Numeric efforts (Inkling also accepts floats) are not offered.
+the discovered levels, then the built-in list below. A template that fails to render
+only disables discovery for that model. Numeric efforts (Inkling also accepts floats)
+are not offered.
+
+If oMLX runs on another machine, for example behind an SSH tunnel to `127.0.0.1:8000`,
+the model folders it reports are not on the local disk. Set `omlx_ssh` in the global
+`~/.config/mycli/config.toml` and mycli reads the template files over ssh instead:
+
+```toml
+omlx_ssh = "xtk@mac"   # needs key login; ssh runs with BatchMode, never prompts
+```
+
+Put it near the top, before any `[table]`: a line after `[cloud.x]` belongs to that
+table and is silently ignored.
+
+Only the small template files are read, in one ssh call (also for
+`/reasoning discover all`); no model is loaded. `omlx_ssh` is ignored in project
+configs, so a cloned repository cannot choose an ssh target. Without it, copy
+`reasoning.toml` from the oMLX machine.
 
 Cold-Fusion supports `/reasoning low|medium|xhigh|einstein|spoon` out of the box.
 To declare or override levels, add a profile in `~/.config/mycli/config.toml`:
