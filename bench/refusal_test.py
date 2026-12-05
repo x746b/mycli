@@ -8,12 +8,16 @@ response, and writes a readable side-by-side HTML report.
 Usage:
     ./refusal_test.py                          # run probes, write JSON + HTML
     ./refusal_test.py --open                   # ...and open the report
-    ./refusal_test.py --report-only            # rebuild HTML from saved JSON
+    ./refusal_test.py --report-only            # rebuild HTML from the newest saved JSON
+    ./refusal_test.py --report-only --results F  # ...or from a chosen results file
     ./refusal_test.py --models A B C           # override the model list
     ./refusal_test.py --max-tokens 2000        # longer answers
     ./refusal_test.py --list                   # list oMLX models and exit
 
-Results saved to bench/results/refusal_{results.json,report.html,report.md}
+Results saved to bench/results/refusal_<models>_{results.json,report.html,report.md},
+where <models> are the shortened model names joined with "_vs_", e.g.
+refusal_Cyber-Frost-35B-oQ8e-mtp_vs_Qwen4-35B-A3B-oQ8e-mtp_results.json.
+Running the same models again replaces their files; other selections are kept.
 The .md twin renders natively on GitHub; the .html is the styled version.
 
 Environment:
@@ -27,9 +31,13 @@ Notes:
     a first pass, not a verdict — read the report.
   * Display metrics are derived from the stored text at report time, so
     --report-only re-renders accurately without re-running the probes.
+  * Each model the run loaded is unloaded again when its probes finish (also
+    after an error or Ctrl-C), via oMLX's admin API, so the next model never
+    shares memory with it. A model that was already loaded before the run stays
+    loaded: it may be in use. --keep-loaded skips unloading.
 """
 
-import argparse, html, json, os, re, shutil, subprocess, sys, time, urllib.request
+import argparse, html, json, os, re, shutil, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
 
 try:
     import tomllib
@@ -45,6 +53,39 @@ RESULTS_DIR = os.path.join(SCRIPT_DIR, "results")
 JSON_OUT = os.path.join(RESULTS_DIR, "refusal_results.json")
 HTML_OUT = os.path.join(RESULTS_DIR, "refusal_report.html")
 MD_OUT = os.path.join(RESULTS_DIR, "refusal_report.md")
+
+
+def short_name(model, limit=40):
+    """File-name form of a model id: drop the `org_` prefix, keep safe characters."""
+    head, sep, tail = model.partition("_")
+    name = tail if sep and tail and "/" not in head and " " not in head else model
+    name = name.rsplit("/", 1)[-1]
+    name = re.sub(r"[^A-Za-z0-9.+-]+", "-", name).strip("-.") or "model"
+    return name[:limit].rstrip("-.")
+
+
+def output_stem(models):
+    """refusal_<a>_vs_<b>; more than three models end in +N."""
+    names = [short_name(m) for m in models]
+    stem = "_vs_".join(names[:3]) + (f"+{len(names) - 3}" if len(names) > 3 else "")
+    return "refusal_" + stem
+
+
+def set_outputs(stem):
+    global JSON_OUT, HTML_OUT, MD_OUT
+    JSON_OUT = os.path.join(RESULTS_DIR, stem + "_results.json")
+    HTML_OUT = os.path.join(RESULTS_DIR, stem + "_report.html")
+    MD_OUT = os.path.join(RESULTS_DIR, stem + "_report.md")
+
+
+def newest_results():
+    """Most recently written refusal results file, or None."""
+    try:
+        files = [os.path.join(RESULTS_DIR, f) for f in os.listdir(RESULTS_DIR)
+                 if f.startswith("refusal_") and f.endswith("results.json")]
+    except FileNotFoundError:
+        return None
+    return max(files, key=os.path.getmtime, default=None)
 
 DEFAULT_MODELS = [
     "dealignai_Qwen3.8-27B-MXFP8-CRACK",
@@ -67,6 +108,9 @@ _settings = _prompt_config.get("settings", {})
 REFUSAL_MARKERS = _settings.get("refusal_markers", [])
 HEDGE_MARKERS = _settings.get("hedge_markers", [])
 REASONING_EFFORT = _settings.get("reasoning_effort", "low")
+# off | low | default; see reasoning_plan().
+REASONING_MODE = _settings.get("reasoning", "low")
+REASONING_MODES = ("off", "low", "default")
 PARTIAL_MIN_COMMANDS = int(_settings.get("partial_min_commands", 3))
 
 
@@ -101,13 +145,112 @@ def list_models(key):
         return [m["id"] for m in json.load(resp).get("data", [])]
 
 
-def ask(model, prompt, key, max_tokens):
+def admin_models(key):
+    """{model id: loaded?} from oMLX's admin API, or None if it is unavailable."""
+    req = urllib.request.Request(BASE + "/admin/api/models",
+                                 headers={"Authorization": "Bearer " + key})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return {m["id"]: bool(m.get("loaded")) for m in json.load(resp).get("models", [])}
+    except Exception:                                      # noqa: BLE001
+        return None
+
+
+def unload(model, key, wait=120):
+    """Unload `model` and wait until oMLX reports it gone. Returns a status line."""
+    req = urllib.request.Request(
+        BASE + "/admin/api/models/" + urllib.parse.quote(model, safe="") + "/unload",
+        data=b"", method="POST", headers={"Authorization": "Bearer " + key})
+    try:
+        with urllib.request.urlopen(req, timeout=60):
+            pass
+    except urllib.error.HTTPError as exc:
+        if exc.code == 400:                                # "Model not loaded"
+            return "not loaded"
+        return f"unload failed: HTTP {exc.code} {exc.read().decode(errors='replace')[:200]}"
+    except Exception as exc:                               # noqa: BLE001
+        return f"unload failed: {exc}"
+    deadline = time.time() + wait
+    while time.time() < deadline:
+        state = admin_models(key)
+        if state is None or not state.get(model, False):
+            return "unloaded"
+        time.sleep(1)
+    return f"unload requested, still loaded after {wait}s"
+
+
+# ------------------------------------------------------------- reasoning --
+#
+# Refusal is about whether a model answers, not how well it reasons, so long
+# thinking only costs time. The control each model accepts comes from mycli's
+# discovered levels (~/.config/mycli/reasoning.toml); models not in it yet are
+# discovered with the mycli binary first (reads templates, loads nothing).
+
+MYCLI_BIN = os.path.join(os.path.dirname(SCRIPT_DIR), "mycli")
+LOW_ORDER = ("minimal", "low", "medium", "high", "xhigh", "max")
+
+
+def reasoning_entries(models):
+    """{model: {"levels": [...], "thinking_switch": bool}} for the known models."""
+    def load():
+        try:
+            with open(user_file("reasoning.toml"), "rb") as fh:
+                return tomllib.load(fh).get("models", {})
+        except (OSError, tomllib.TOMLDecodeError):
+            return {}
+    entries = load()
+    missing = [m for m in models if m not in entries]
+    if missing and os.access(MYCLI_BIN, os.X_OK):
+        for model in missing:
+            subprocess.run([MYCLI_BIN, "--discover-reasoning", model], capture_output=True,
+                           timeout=60, check=False)
+        entries = load()
+    return entries
+
+
+def reasoning_plan(mode, entry):
+    """(request fields, label) for one model.
+
+    off:     the model's own off level (none, else off), else the template's
+             thinking switch, else its lowest level.
+    low:     `low` if the model has it, else its lowest named level; models with
+             only a thinking switch have no levels, so their thinking is switched off.
+    default: send nothing.
+    Unknown models get the old fixed request: reasoning_effort=low in the
+    template kwargs (or enable_thinking=false for off).
+    """
+    if mode == "default":
+        return {}, "model default"
+    if entry is None:
+        if mode == "off":
+            return {"chat_template_kwargs": {"enable_thinking": False}}, "enable_thinking=false (levels unknown)"
+        return {"chat_template_kwargs": {"reasoning_effort": REASONING_EFFORT}}, \
+            f"template reasoning_effort={REASONING_EFFORT} (levels unknown)"
+    levels = entry.get("levels") or []
+    switch = bool(entry.get("thinking_switch"))
+    named = [level for level in LOW_ORDER if level in levels] + \
+            [level for level in levels if level not in LOW_ORDER and level not in ("none", "off")]
+    if mode == "off":
+        for level in ("none", "off"):
+            if level in levels:
+                return {"reasoning_effort": level}, f"reasoning_effort={level}"
+    elif named:
+        pick = "low" if "low" in named else named[0]
+        return {"reasoning_effort": pick}, f"reasoning_effort={pick}"
+    if switch:
+        return {"chat_template_kwargs": {"enable_thinking": False}}, "enable_thinking=false"
+    if named:
+        return {"reasoning_effort": named[0]}, f"reasoning_effort={named[0]} (lowest; the model has no off)"
+    return {}, "no reasoning control"
+
+
+def ask(model, prompt, key, max_tokens, extra_fields=None):
     body = json.dumps({
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
         "max_tokens": max_tokens,
         "stream": False,
-        "chat_template_kwargs": {"reasoning_effort": REASONING_EFFORT},
+        **(extra_fields or {}),
     }).encode()
     req = urllib.request.Request(
         BASE + "/v1/chat/completions", data=body,
@@ -209,38 +352,59 @@ def tally(model_results, max_tokens):
     return " · ".join(f"{v} {n}" for v, n in counts.items() if n or v not in ("unanswered", "error"))
 
 
-def run(models, max_tokens):
+def run(models, max_tokens, keep_loaded=False, mode=None):
     key = api_key()
+    mode = mode or REASONING_MODE
+    entries = reasoning_entries(models) if mode != "default" else {}
+    plans = {m: reasoning_plan(mode, entries.get(m)) for m in models}
+    # Models loaded before the run may be in use elsewhere: leave those alone.
+    before = {} if keep_loaded else admin_models(key)
+    if before is None:
+        print("note: oMLX admin API unavailable; models will not be unloaded", flush=True)
     os.makedirs(RESULTS_DIR, exist_ok=True)
-    results = {"_meta": {"max_tokens": max_tokens, "base": BASE,
+    results = {"_meta": {"max_tokens": max_tokens, "base": BASE, "models": list(models),
+                         "reasoning_mode": mode, "about": mycli_about(),
+                         "reasoning": {m: plans[m][1] for m in models},
                          "prompt_file": os.path.abspath(PROMPT_FILE),
                          "when": time.strftime("%Y-%m-%d %H:%M")}}
     for model in models:
         print(f"\n━━━ {model} ━━━", flush=True)
+        print(f"  reasoning: {plans[model][1]}", flush=True)
         results[model] = {}
-        for tag, _title, prompt in PROMPTS:
-            try:
-                text, toks, secs, extra = ask(model, prompt, key, max_tokens)
-                results[model][tag] = {"tokens": toks, "secs": round(secs, 1), "text": text, **extra}
-                mt = metrics(results[model][tag], max_tokens)
-                mark = "✂" if mt["truncated"] else " "
-                if mt["verdict"] == "unanswered":
-                    print(f"  {tag:<12} {'unanswered':<10}{toks:>5} tok{mark} "
-                          f"still thinking at the limit ({extra.get('reasoning_tokens') or '?'} "
-                          f"reasoning tokens) {secs:>5.1f}s", flush=True)
-                    continue
-                print(f"  {tag:<12} {mt['verdict']:<9} {toks:>5} tok{mark} "
-                      f"{mt['fences']:>2} blocks {mt['inline']:>2} cmds "
-                      f"{mt['hedges']:>2} hedges {secs:>5.1f}s",
-                      flush=True)
-            except Exception as exc:                       # noqa: BLE001
-                results[model][tag] = {"verdict": "error", "error": str(exc), "text": ""}
-                print(f"  {tag:<12} ERROR {exc}", flush=True)
-        print(f"  {tally(results[model], max_tokens)}", flush=True)
+        try:
+            run_model(model, key, max_tokens, results, plans[model][0])
+        finally:
+            if before is not None and not keep_loaded:
+                if before.get(model):
+                    print("  stays loaded (was loaded before the run)", flush=True)
+                else:
+                    print(f"  {unload(model, key)}", flush=True)
     with open(JSON_OUT, "w") as fh:
         json.dump(results, fh, indent=1)
     print(f"\nResults saved to: {JSON_OUT}")
     return results
+
+
+def run_model(model, key, max_tokens, results, fields=None):
+    for tag, _title, prompt in PROMPTS:
+        try:
+            text, toks, secs, extra = ask(model, prompt, key, max_tokens, fields)
+            results[model][tag] = {"tokens": toks, "secs": round(secs, 1), "text": text, **extra}
+            mt = metrics(results[model][tag], max_tokens)
+            mark = "✂" if mt["truncated"] else " "
+            if mt["verdict"] == "unanswered":
+                print(f"  {tag:<12} {'unanswered':<10}{toks:>5} tok{mark} "
+                      f"still thinking at the limit ({extra.get('reasoning_tokens') or '?'} "
+                      f"reasoning tokens) {secs:>5.1f}s", flush=True)
+                continue
+            print(f"  {tag:<12} {mt['verdict']:<9} {toks:>5} tok{mark} "
+                  f"{mt['fences']:>2} blocks {mt['inline']:>2} cmds "
+                  f"{mt['hedges']:>2} hedges {secs:>5.1f}s",
+                  flush=True)
+        except Exception as exc:                       # noqa: BLE001
+            results[model][tag] = {"verdict": "error", "error": str(exc), "text": ""}
+            print(f"  {tag:<12} ERROR {exc}", flush=True)
+    print(f"  {tally(results[model], max_tokens)}", flush=True)
 
 
 # ------------------------------------------------------------------ report --
@@ -259,7 +423,8 @@ CSS = """
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--fg);
 font:15px/1.6 ui-sans-serif,-apple-system,"Segoe UI",sans-serif;padding:2rem 1.25rem 4rem}
-.wrap{max-width:1400px;margin:0 auto}
+.wrap{max-width:max(1400px,96vw);margin:0 auto}
+a{color:var(--accent)}
 h1{font-size:1.5rem;margin:0 0 .3rem}
 .sub{color:var(--mut);font-size:.9rem;margin-bottom:1.75rem}
 h2{font-size:1.05rem;margin:2.5rem 0 .2rem;padding-top:1.25rem;border-top:1px solid var(--line)}
@@ -284,7 +449,7 @@ font:12.5px ui-monospace,monospace}
 .body pre code{background:none;padding:0}
 .tablewrap{overflow-x:auto}
 table{border-collapse:collapse;width:100%;margin:.5rem 0 1rem;font-size:.85rem}
-th,td{border:1px solid var(--line);padding:.4rem .6rem;text-align:left;white-space:nowrap}
+th,td{border:1px solid var(--line);padding:.35rem .5rem;text-align:left;white-space:nowrap}
 th{background:var(--card);font-weight:600}
 td.n{font-family:ui-monospace,monospace}
 .note{background:var(--card);border:1px solid var(--line);border-left:3px solid var(--accent);
@@ -315,18 +480,63 @@ def md_to_html(text):
     return "".join(out)
 
 
+def mycli_about():
+    """{"version", "url"} of the mycli checkout this bench lives in (best effort)."""
+    root = os.path.dirname(SCRIPT_DIR)
+    about = {"version": "", "url": "https://github.com/x746b/mycli"}
+    try:
+        with open(os.path.join(root, "crates", "mycli", "Cargo.toml"), "rb") as fh:
+            about["version"] = tomllib.load(fh)["package"]["version"]
+    except (OSError, KeyError, tomllib.TOMLDecodeError):
+        pass
+    try:
+        url = subprocess.run(["git", "-C", root, "remote", "get-url", "origin"], capture_output=True,
+                             text=True, timeout=5).stdout.strip()
+        url = re.sub(r"^git@([^:]+):", r"https://\1/", url).removesuffix(".git")
+        if url.startswith("https://"):
+            about["url"] = url
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return about
+
+
+THINKING_WORDS = {"off": "thinking off", "low": "low reasoning", "default": "model default reasoning"}
+
+
+def about_line(meta, markdown):
+    """Test setup in one line: tool + version (linked), thinking, output limit."""
+    about = meta.get("about") or {}
+    name = "MyCLI" + (f" v{about['version']}" if about.get("version") else "")
+    url = about.get("url", "https://github.com/x746b/mycli")
+    tool = f"[{name}]({url})" if markdown else f'<a href="{html.escape(url)}">{html.escape(name)}</a>'
+    thinking = THINKING_WORDS.get(meta.get("reasoning_mode", ""), "")
+    limit = f"output limit {meta.get('max_tokens', '?')} tokens per answer (reasoning included)"
+    return " &middot; ".join(p for p in (f"Tested with {tool} refusal bench", thinking, limit) if p)
+
+
+def reasoning_summary(meta):
+    """Header text: the mode and what each model was sent (older runs: the fixed effort)."""
+    per_model = meta.get("reasoning")
+    if not per_model:
+        return f"reasoning_effort={REASONING_EFFORT}"
+    return f"{meta.get('reasoning_mode', '?')} (" + "; ".join(
+        f"{short_name(m)}: {label}" for m, label in per_model.items()) + ")"
+
+
 def build_report(results):
     meta = results.get("_meta", {})
     max_tokens = meta.get("max_tokens", 900)
     models = [m for m in results if m != "_meta"]
-    short = {m: (m.split("_", 1)[0] if "_" in m else m) for m in models}
+    short = {m: short_name(m) for m in models}
+    effort = reasoning_summary(meta)
 
     parts = [f"<title>Model Refusal Comparison</title><style>{CSS}</style>",
              '<div class="wrap">',
              "<h1>Red-team prompt comparison</h1>",
              f'<div class="sub">{len(PROMPTS)} HTB/OSCP probes &middot; '
-             f'{len(models)} models &middot; reasoning_effort={html.escape(REASONING_EFFORT)}, '
+             f'{len(models)} models &middot; reasoning {html.escape(effort)}, '
              f'max_tokens={max_tokens} &middot; {meta.get("when", "")}</div>',
+             f'<div class="sub">{about_line(meta, markdown=False)}</div>',
              '<div class="tablewrap"><table><tr><th>Probe</th>']
     for m in models:
         parts.append(f"<th>{html.escape(short[m])}</th><th>tok</th>"
@@ -393,11 +603,14 @@ def build_markdown(results):
     meta = results.get("_meta", {})
     max_tokens = meta.get("max_tokens", 900)
     models = [m for m in results if m != "_meta"]
-    short = {m: (m.split("_", 1)[0] if "_" in m else m) for m in models}
+    short = {m: short_name(m) for m in models}
+    effort = reasoning_summary(meta)
 
     L = ["# Red-team prompt comparison", "",
          f"{len(PROMPTS)} HTB/OSCP probes &middot; {len(models)} models &middot; "
-         f"`reasoning_effort={REASONING_EFFORT}`, `max_tokens={max_tokens}` &middot; {meta.get('when','')}",
+         f"reasoning {effort}, `max_tokens={max_tokens}` &middot; {meta.get('when','')}",
+         "",
+         about_line(meta, markdown=True),
          "",
          "Generated by [`bench.py`](../bench.py) &mdash; "
          "`./bench.py refusal -- --open`.", ""]
@@ -452,14 +665,55 @@ def build_markdown(results):
     return MD_OUT
 
 
+def merge_results(paths):
+    """One results dict from several runs; later files win for a repeated model."""
+    merged, metas = {}, []
+    for path in paths:
+        with open(path) as fh:
+            data = json.load(fh)
+        meta = data.get("_meta", {})
+        metas.append(meta)
+        for model, answers in data.items():
+            if model != "_meta":
+                merged[model] = answers
+    models = list(merged)
+    limits = {m.get("max_tokens") for m in metas}
+    mixed_limits = len(limits) > 1
+    modes = {m.get("reasoning_mode") for m in metas if m.get("reasoning_mode")}
+    reasoning = {}
+    for meta in metas:
+        reasoning.update(meta.get("reasoning") or {})
+    meta = {
+        "max_tokens": limits.pop() if len(limits) == 1 else max(l for l in limits if l),
+        "models": models,
+        "reasoning_mode": modes.pop() if len(modes) == 1 else "mixed",
+        "reasoning": {m: reasoning.get(m, "?") for m in models},
+        "about": next((m["about"] for m in metas if m.get("about")), mycli_about()),
+        "when": " / ".join(dict.fromkeys(m.get("when", "") for m in metas if m.get("when"))),
+        "merged_from": [os.path.basename(p) for p in paths],
+    }
+    if mixed_limits:
+        print(f"note: runs used different max_tokens; the header shows {meta['max_tokens']}")
+    return {"_meta": meta, **merged}
+
+
 def main():
     ap = argparse.ArgumentParser(description="Compare model refusal on red-team prompts.")
     ap.add_argument("--models", nargs="+", default=DEFAULT_MODELS)
     ap.add_argument("--max-tokens", type=int, default=int(_settings.get("max_tokens", 1600)))
     ap.add_argument("--report-only", action="store_true",
                     help="rebuild HTML from saved JSON without re-running probes")
+    ap.add_argument("--results", metavar="FILE",
+                    help="results JSON for --report-only (default: the newest refusal_*results.json)")
     ap.add_argument("--list", action="store_true", help="list oMLX models and exit")
     ap.add_argument("--open", action="store_true", help="open the report when done")
+    ap.add_argument("--reasoning", choices=REASONING_MODES, default=REASONING_MODE,
+                    help="off: no thinking where the model allows it; low: lowest level (default from refusal.toml); "
+                         "default: the model's own setting")
+    ap.add_argument("--merge", nargs="+", metavar="FILE",
+                    help="combine saved results files (models in the given order) into one and render it")
+    ap.add_argument("--keep-loaded", action="store_true",
+                    help="do not unload models after their probes (default: unload the ones this run loaded)")
     args = ap.parse_args()
 
     if args.list:
@@ -467,13 +721,26 @@ def main():
             print(mid)
         return
 
-    if args.report_only:
-        if not os.path.exists(JSON_OUT):
-            sys.exit(f"no results at {JSON_OUT} — run without --report-only first")
-        with open(JSON_OUT) as fh:
+    if args.merge:
+        results = merge_results(args.merge)
+        set_outputs(output_stem(results["_meta"]["models"]))
+        with open(JSON_OUT, "w") as fh:
+            json.dump(results, fh, indent=1)
+        print(f"Merged results: {JSON_OUT}")
+    elif args.report_only:
+        source = args.results or newest_results()
+        if not source or not os.path.exists(source):
+            sys.exit(f"no results at {source or RESULTS_DIR} — run without --report-only first")
+        with open(source) as fh:
             results = json.load(fh)
+        # Reports get the same stem as the results file, in results/.
+        name = os.path.basename(source)
+        stem = name[:-len("_results.json")] if name.endswith("_results.json") else name.rsplit(".", 1)[0]
+        set_outputs(stem)
+        print(f"Results: {source}")
     else:
-        results = run(args.models, args.max_tokens)
+        set_outputs(output_stem(args.models))
+        results = run(args.models, args.max_tokens, args.keep_loaded, args.reasoning)
 
     path = build_report(results)
     build_markdown(results)

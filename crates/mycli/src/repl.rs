@@ -934,19 +934,23 @@ async fn build_agent(config: &mut Config, prompts: &crate::prompts::Prompts, ski
     }
     if let Some(value) = config.top_p { builder = builder.top_p(value); }
     if let Some(value) = config.min_p { builder = builder.min_p(value); }
-    if let Some(effort) = effort {
-        builder = builder.reasoning_effort(effort);
-    }
-
     // Starting with thinking off means off at the model level too, where the
     // provider can do that — otherwise the model still pays to reason and the
     // output is merely discarded.
-    if is_local_provider(config) {
-        if let Some(on) = config.thinking {
-            builder = builder.thinking(on);
-        } else if !config.show_thinking {
-            builder = builder.thinking(false);
-        }
+    let thinking = if is_local_provider(config) {
+        config.thinking.or((!config.show_thinking).then_some(false))
+    } else {
+        None
+    };
+    // Qwen4-style models switch thinking through the effort and reject a
+    // conflicting enable_thinking, so they get only the effort.
+    let via_effort = config.thinking_via_effort(&resolved_model);
+    let effort = if via_effort && thinking == Some(false) { Some("off") } else { effort };
+    if let Some(effort) = effort {
+        builder = builder.reasoning_effort(effort);
+    }
+    if let (Some(on), false) = (thinking, via_effort) {
+        builder = builder.thinking(on);
     }
 
     if config.auto_approve {
@@ -1685,12 +1689,33 @@ fn apply_thinking_command(
     arg: &str,
     renderer: &mut Renderer,
     agent: &mut Agent,
-    config: &Config,
+    config: &mut Config,
+    model: &str,
 ) {
     let switchable = is_local_provider(config);
+    let via_effort = switchable && config.thinking_via_effort(model);
 
     let mut set = |on: bool, renderer: &mut Renderer| {
         render::set_thinking_visible(on);
+        if via_effort {
+            // Qwen4: the effort is the switch; enable_thinking next to a
+            // conflicting effort makes the template refuse the request.
+            agent.clear_thinking_enabled();
+            let effort = if on {
+                (config.reasoning_effort.as_deref() != Some("off")).then(|| config.reasoning_effort.clone()).flatten()
+                    .filter(|e| e != "default")
+            } else {
+                Some("off".to_string())
+            };
+            agent.set_reasoning_effort(effort.clone());
+            remember_reasoning(config, model, effort);
+            renderer.notice(&format!(
+                "reasoning {} {DIM}(model level: reasoning effort → {})\x1b[0m",
+                if on { "on" } else { "off" },
+                config.reasoning_effort.as_deref().unwrap_or("default")
+            ));
+            return;
+        }
         if !switchable {
             renderer.notice(&format!(
                 "reasoning {} {DIM}(display only — use /reasoning to set effort on {})\x1b[0m",
@@ -1796,7 +1821,7 @@ fn pick_reasoning(config: &Config, model: &str, current: Option<&str>) -> Option
     let labels: Vec<String> = values.iter().map(|value| {
         let description = match *value {
             "default" => "Default — use the model's default",
-            "none" => "Off — disable reasoning",
+            "none" | "off" => "Off — disable reasoning",
             "on" => "On — enable reasoning",
             "minimal" => "Minimal — least reasoning",
             "low" => "Low — faster responses, lighter reasoning",
@@ -1872,7 +1897,7 @@ fn reasoning_subcommand(arg: &str, config: &Config, model: &str, renderer: &mut 
             None
         }
         "preset" if !rest.is_empty() => {
-            let level = if rest == "off" { "none" } else { rest };
+            let level = if rest == "off" { config.off_level(model) } else { rest };
             if level == "default" {
                 return match crate::reasoning_cache::set_preset(model, None) {
                     Ok(()) => { renderer.notice(&format!("reasoning preset for {model} removed")); Some(None) }
@@ -2441,7 +2466,7 @@ pub async fn run(cli: Cli, config: Config) -> anyhow::Result<()> {
                     }
                 }
                 CommandResult::Thinking(arg) => {
-                    apply_thinking_command(&arg, &mut renderer, &mut agent, &config)
+                    apply_thinking_command(&arg, &mut renderer, &mut agent, &mut config, &current_model)
                 }
                 CommandResult::Reasoning(arg) if arg.starts_with("discover") || arg.starts_with("preset") => {
                     if let Some(effort) = reasoning_subcommand(&arg, &config, &current_model, &mut renderer) {
@@ -2464,7 +2489,7 @@ pub async fn run(cli: Cli, config: Config) -> anyhow::Result<()> {
                     } else if arg == "default" {
                         None
                     } else {
-                        let arg = if arg == "off" { "none".to_string() } else { arg };
+                        let arg = if arg == "off" { config.off_level(&current_model).to_string() } else { arg };
                         if let Err(e) = config.validate_reasoning(&current_model, &arg) {
                             renderer.error(&e.to_string());
                             continue;

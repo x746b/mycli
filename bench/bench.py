@@ -1404,6 +1404,24 @@ def pick_refusal_budget() -> int | None:
     return int(choice.split()[0]) if choice else None
 
 
+REFUSAL_REASONING = [
+    ("off", "no thinking where the model allows it; fastest"),
+    ("low", "low effort; switch-only models think not at all"),
+    ("default", "the model's own setting; reasoning models may think at length"),
+]
+
+
+def pick_refusal_reasoning() -> str | None:
+    """Reasoning mode for refusal probes. None on Esc."""
+    try:
+        default = load_toml(PROMPTS / "refusal.toml").get("settings", {}).get("reasoning", "low")
+    except (OSError, tomllib.TOMLDecodeError):
+        default = "low"
+    labels = [f"{mode:<7} · {note}{' (default)' if mode == default else ''}" for mode, note in REFUSAL_REASONING]
+    choice = picker("Reasoning per answer", labels)
+    return choice.split()[0] if choice else None
+
+
 def menu() -> int:
     action = picker("MyCLI benchmark", ["Run benchmark", "Run live HTB task", "Run refusal comparison", "Grade results", "List local models", "Exit"])
     if action == "Run benchmark":
@@ -1415,7 +1433,12 @@ def menu() -> int:
         if not models:
             return 0
         budget = pick_refusal_budget()
-        return run_refusal(["--models", *models, "--max-tokens", str(budget)]) if budget else 0
+        if not budget:
+            return 0
+        reasoning = pick_refusal_reasoning()
+        if not reasoning:
+            return 0
+        return run_refusal(["--models", *models, "--max-tokens", str(budget), "--reasoning", reasoning])
     if action == "Grade results":
         return interactive_grade()
     if action == "List local models":

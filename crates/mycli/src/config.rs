@@ -416,6 +416,20 @@ impl Config {
         })
     }
 
+    /// What `/reasoning off` sends: `none`, or `off` for models that list
+    /// `off` but not `none` (Qwen4).
+    pub fn off_level(&self, model: &str) -> &'static str {
+        let choices = self.reasoning_choices(model);
+        if !choices.iter().any(|c| c == "none") && choices.iter().any(|c| c == "off") { "off" } else { "none" }
+    }
+
+    /// The model turns thinking on and off through its effort (`off`), and
+    /// its template rejects `enable_thinking` next to a conflicting effort
+    /// (Qwen4: thinking off with effort low, or on with effort off).
+    pub fn thinking_via_effort(&self, model: &str) -> bool {
+        self.is_local() && self.off_level(model) == "off"
+    }
+
     pub fn validate_reasoning(&self, model: &str, effort: &str) -> cersei_types::Result<()> {
         cersei_provider::reasoning::validate_with_levels(model, effort, self.reasoning_levels_for(model).as_deref())
     }
@@ -1343,6 +1357,28 @@ reasoning_levels = []
         cloud.provider = "deepseek".into();
         cloud.base_url = "https://api.deepseek.com/v1".into();
         assert_eq!(cloud.reasoning_choices("deepseek-flash"), ["none", "low", "high", "max"]);
+    }
+
+    #[test]
+    fn off_sends_the_models_own_off_value() {
+        let config: Config = toml::from_str(r#"
+[local.qwen4]
+model = "Qwen4"
+reasoning_levels = ["low", "high", "xhigh", "off"]
+[local.both]
+model = "Both"
+reasoning_levels = ["none", "off", "high"]
+[local.plain]
+model = "Plain"
+reasoning_levels = ["none", "high"]
+"#).unwrap();
+        let qwen4 = config.with_local_profile("qwen4", &config).unwrap();
+        assert_eq!(qwen4.off_level("Qwen4"), "off");
+        assert!(qwen4.validate_reasoning("Qwen4", "off").is_ok());
+        assert_eq!(config.with_local_profile("both", &config).unwrap().off_level("Both"), "none");
+        assert_eq!(config.with_local_profile("plain", &config).unwrap().off_level("Plain"), "none");
+        assert!(qwen4.thinking_via_effort("Qwen4"));
+        assert!(!config.with_local_profile("both", &config).unwrap().thinking_via_effort("Both"));
     }
 
     #[test]

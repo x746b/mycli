@@ -289,6 +289,12 @@ impl Agent {
         self.context_state.lock().measured_tokens = 0;
     }
 
+    /// Stop sending the thinking switch; the server default applies.
+    pub fn clear_thinking_enabled(&mut self) {
+        self.thinking_enabled = None;
+        self.context_state.lock().measured_tokens = 0;
+    }
+
     pub fn thinking_enabled(&self) -> Option<bool> {
         self.thinking_enabled
     }

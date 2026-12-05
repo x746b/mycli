@@ -87,6 +87,11 @@ context_window = 32768
 model = "DavidAU-Qwen-Cold-Fusion-709"
 context_window = 32768
 reasoning_levels = []
+[local.qwen4]
+model = "Qwen4-35B-A3B-test"
+context_window = 32768
+reasoning_levels = ["low", "high", "xhigh", "off"]
+reasoning_effort = "low"
 ''')
             env = {key: value for key, value in os.environ.items() if not key.startswith("MYCLI_")}
             env.update(HOME=str(home), XDG_CONFIG_HOME=str(root / "xdg"),
@@ -127,6 +132,21 @@ reasoning_levels = []
             assert "Available: default, brief, deep" in result.stderr
             assert bodies[3]["model"] == "DavidAU-Qwen-Cold-Fusion-709"
             print("PASS: custom profile levels, CLI override, default reset, typo rejection, Cold-Fusion thinking switch, profile isolation")
+
+            # Qwen4 lists "off" but not "none" and rejects enable_thinking next to a
+            # conflicting effort: thinking is switched through the effort alone.
+            requests, _ = run("qwen4", "--no-thinking", "hello")
+            assert requests[0][1]["reasoning_effort"] == "off"
+            assert "chat_template_kwargs" not in requests[0][1]
+            requests, result = run("qwen4", commands="\n".join([
+                "first", "/thinking off", "second", "/thinking on", "third",
+                "/reasoning xhigh", "/thinking on", "fourth", "/reasoning off", "fifth", "/quit", "",
+            ]))
+            assert len(requests) == 5, result.stderr
+            bodies = [body for _, body in requests]
+            assert [body.get("reasoning_effort") for body in bodies] == ["low", "off", None, "xhigh", "off"], bodies
+            assert not any("chat_template_kwargs" in body for body in bodies), bodies
+            print("PASS: Qwen4-style /thinking and --no-thinking switch the effort, never send enable_thinking")
             check_picker(root, env)
     finally:
         server.shutdown()

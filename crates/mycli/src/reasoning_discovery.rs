@@ -19,7 +19,9 @@ const STANDARD_ORDER: &[&str] = &["none", "minimal", "low", "medium", "high", "x
 /// Extra names tried for every template; shown after the standard ones.
 const EXTRA_CANDIDATES: &[&str] = &["on", "off", "no_think"];
 /// Names the CLI reserves; a template may accept them, but they are never offered.
-const RESERVED: &[&str] = &["default", "off"];
+/// `off` is not reserved: `/reasoning off` sends it when the model knows `off`
+/// but not `none` (Qwen4).
+const RESERVED: &[&str] = &["default"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Status {
@@ -86,12 +88,23 @@ impl Discovered {
     }
 }
 
+/// What `ChatTemplate::source` holds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TemplateKind {
+    #[default]
+    Jinja,
+    /// Python encoder files (remote-code tokenizers such as Qwen4's
+    /// `encoding_qwen4.py`), concatenated; scanned, never run.
+    Python,
+}
+
 /// Template text plus the special tokens it expects in its context.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ChatTemplate {
     pub source: String,
     pub bos_token: String,
     pub eos_token: String,
+    pub kind: TemplateKind,
 }
 
 impl ChatTemplate {
@@ -228,6 +241,9 @@ fn scan(source: &str) -> Scan {
 // ─── Classification ─────────────────────────────────────────────────────────
 
 pub fn discover(template: &ChatTemplate) -> Discovered {
+    if template.kind == TemplateKind::Python {
+        return discover_python(template);
+    }
     let sha = template.sha256();
     let failed = |status: Status| Discovered {
         levels: Vec::new(), template_default: None, aliases: Vec::new(),
@@ -308,6 +324,50 @@ pub fn discover(template: &ChatTemplate) -> Discovered {
     Discovered { levels, template_default, aliases, thinking_switch, template_sha256: sha, status }
 }
 
+// ─── Python encoders ────────────────────────────────────────────────────────
+
+/// Levels from a Python encoder without running it: the tuple or list assigned
+/// to a `*REASONING_EFFORTS*` name, else a `Literal[...]` reasoning-effort type.
+/// The default is the `(None, None)` entry of a thinking map, else the default
+/// value of a `reasoning_effort` parameter.
+fn discover_python(template: &ChatTemplate) -> Discovered {
+    let source = &template.source;
+    let literal_re = Regex::new(r#"['"]([a-z][a-z0-9_]{0,15})['"]"#).unwrap();
+    let collection = Regex::new(r"(?i)\b\w*reasoning_efforts\w*\s*(?::[^=\n]*)?=\s*[(\[{]([^)\]}]*)").unwrap();
+    let literal_type = Regex::new(r"(?is)\b\w*reasoning_?effort\w*\s*(?::\s*\w+)?\s*=\s*\(?\s*Literal\[([^\]]*)\]").unwrap();
+    let body = collection.captures(source).or_else(|| literal_type.captures(source)).map(|c| c[1].to_string());
+    let mut levels: Vec<String> = Vec::new();
+    for capture in literal_re.captures_iter(body.as_deref().unwrap_or_default()) {
+        let value = capture[1].to_string();
+        if !RESERVED.contains(&value.as_str()) && !levels.contains(&value) {
+            levels.push(value);
+        }
+    }
+    let written: Vec<String> = levels.clone();
+    let rank = |name: &str| -> (usize, usize) {
+        match STANDARD_ORDER.iter().position(|s| *s == name) {
+            Some(i) => (0, i),
+            None => (1, written.iter().position(|s| s == name).unwrap_or(usize::MAX)),
+        }
+    };
+    levels.sort_by_key(|name| rank(name));
+
+    let mapped = Regex::new(r#"\(\s*None\s*,\s*None\s*\)\s*:\s*['"]([a-z0-9_]+)['"]"#).unwrap();
+    let parameter = Regex::new(r#"\breasoning_effort\s*(?::[^=,\n)]*)?=\s*['"]([a-z0-9_]+)['"]"#).unwrap();
+    let template_default = mapped.captures_iter(source).chain(parameter.captures_iter(source))
+        .map(|c| c[1].to_string())
+        .find(|d| levels.contains(d));
+    let thinking_switch = source.contains("enable_thinking");
+    let status = if !levels.is_empty() {
+        Status::Ok
+    } else if thinking_switch {
+        Status::ThinkingOnly
+    } else {
+        Status::NoControl
+    };
+    Discovered { levels, template_default, aliases: Vec::new(), thinking_switch, template_sha256: template.sha256(), status }
+}
+
 // ─── Template lookup ────────────────────────────────────────────────────────
 
 fn token_text(value: Option<&serde_json::Value>) -> String {
@@ -334,27 +394,50 @@ fn read_json(path: &Path) -> Option<serde_json::Value> {
     serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
 }
 
-/// Files a template can come from, in lookup order.
-pub const TEMPLATE_FILES: &[&str] = &["chat_template.jinja", "chat_template.json", "tokenizer_config.json"];
+/// Files a template can come from, in lookup order. `tokenizer-compat/` is
+/// where Qwen4 keeps a Jinja version of its Python encoder.
+pub const TEMPLATE_FILES: &[&str] = &[
+    "chat_template.jinja", "chat_template.json", "tokenizer_config.json", "tokenizer-compat/chat_template.jinja",
+];
+
+/// Python encoder files: `<prefix>*.py` in the model folder, the last resort.
+pub const PYTHON_PREFIXES: &[&str] = &["encoding_", "tokenization_"];
+
+fn is_python_encoder(name: &str) -> bool {
+    !name.contains('/') && name.ends_with(".py") && PYTHON_PREFIXES.iter().any(|p| name.starts_with(p))
+}
 
 /// First of `chat_template.jinja`, `chat_template.json`, `tokenizer_config.json`,
-/// read through `read` (local disk or a batch fetched over ssh).
-fn template_from(read: impl Fn(&str) -> Option<String>, dir: &Path) -> Result<ChatTemplate, String> {
+/// `tokenizer-compat/chat_template.jinja`, then the Python encoders among
+/// `names`, read through `read` (local disk or a batch fetched over ssh).
+fn template_from(read: impl Fn(&str) -> Option<String>, names: &[String], dir: &Path) -> Result<ChatTemplate, String> {
     let json = |name: &str| read(name).and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
     let tokenizer = json("tokenizer_config.json");
-    let source = read("chat_template.jinja")
+    let bos_token = token_text(tokenizer.as_ref().and_then(|t| t.get("bos_token")));
+    let eos_token = token_text(tokenizer.as_ref().and_then(|t| t.get("eos_token")));
+    let jinja = read("chat_template.jinja")
         .or_else(|| template_field(json("chat_template.json")?.get("chat_template")))
         .or_else(|| template_field(tokenizer.as_ref()?.get("chat_template")))
-        .ok_or_else(|| format!("no chat template in {}", dir.display()))?;
-    Ok(ChatTemplate {
-        source,
-        bos_token: token_text(tokenizer.as_ref().and_then(|t| t.get("bos_token"))),
-        eos_token: token_text(tokenizer.as_ref().and_then(|t| t.get("eos_token"))),
-    })
+        .or_else(|| read("tokenizer-compat/chat_template.jinja"));
+    if let Some(source) = jinja {
+        return Ok(ChatTemplate { source, bos_token, eos_token, kind: TemplateKind::Jinja });
+    }
+    let mut python: Vec<&String> = names.iter().filter(|n| is_python_encoder(n)).collect();
+    // encoding_* before tokenization_*, each sorted, so the hash is stable.
+    python.sort_by_key(|n| (PYTHON_PREFIXES.iter().position(|p| n.starts_with(p)), n.as_str()));
+    let source: String = python.iter().filter_map(|n| read(n)).collect::<Vec<_>>().join("\n");
+    if !source.is_empty() {
+        return Ok(ChatTemplate { source, bos_token, eos_token, kind: TemplateKind::Python });
+    }
+    Err(format!("no chat template in {}", dir.display()))
 }
 
 pub fn load_template(dir: &Path) -> Result<ChatTemplate, String> {
-    template_from(|name| std::fs::read_to_string(dir.join(name)).ok(), dir)
+    let names: Vec<String> = std::fs::read_dir(dir).map(|entries| entries.flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| is_python_encoder(n))
+        .collect()).unwrap_or_default();
+    template_from(|name| std::fs::read_to_string(dir.join(name)).ok(), &names, dir)
 }
 
 // ─── Templates over ssh ─────────────────────────────────────────────────────
@@ -377,9 +460,13 @@ pub fn fetch_script(dirs: &[PathBuf]) -> String {
     script.push_str(FRAME);
     script.push_str(" %s %s %s\\n' \"$2\" \"$3\" \"$n\"; cat \"$1/$3\"; fi; }\n");
     for (i, dir) in dirs.iter().enumerate() {
+        let quoted = shell_quote(&dir.to_string_lossy());
         for name in TEMPLATE_FILES {
-            script.push_str(&format!("cat_file {} {i} {name}\n", shell_quote(&dir.to_string_lossy())));
+            script.push_str(&format!("cat_file {quoted} {i} {name}\n"));
         }
+        // An unmatched glob stays literal; cat_file skips it.
+        let globs: Vec<String> = PYTHON_PREFIXES.iter().map(|p| format!("{quoted}/{p}*.py")).collect();
+        script.push_str(&format!("for f in {}; do cat_file {quoted} {i} \"${{f##*/}}\"; done\n", globs.join(" ")));
     }
     script
 }
@@ -435,7 +522,8 @@ pub fn load_templates_ssh(host: &str, dirs: &[PathBuf]) -> Result<Vec<Result<Cha
     let files = parse_fetch(&output.stdout);
     Ok(dirs.iter().enumerate().map(|(i, dir)| {
         let found = |name: &str| files.get(&(i, name.to_string())).cloned();
-        template_from(found, dir).map_err(|e| format!("{e} on {host}"))
+        let names: Vec<String> = files.keys().filter(|(index, _)| *index == i).map(|(_, n)| n.clone()).collect();
+        template_from(found, &names, dir).map_err(|e| format!("{e} on {host}"))
     }).collect())
 }
 
@@ -576,6 +664,7 @@ mod tests {
             source: std::fs::read_to_string(path).unwrap(),
             bos_token: "<s>".into(),
             eos_token: "</s>".into(),
+            kind: TemplateKind::Jinja,
         }
     }
 
@@ -632,6 +721,51 @@ mod tests {
         let d = discover(&fixture("cold-fusion-synthetic.jinja"));
         assert_eq!(d.levels, strings(&["low", "medium", "xhigh", "einstein", "spoon"]));
         assert_eq!(d.template_default.as_deref(), Some("medium"));
+    }
+
+    #[test]
+    fn qwen4_template_offers_off_and_high_default() {
+        let d = discover(&fixture("qwen4-compat.jinja"));
+        assert_eq!(d.status, Status::Ok);
+        assert_eq!(d.levels, strings(&["low", "high", "xhigh", "off"]));
+        assert_eq!(d.template_default.as_deref(), Some("high"));
+        assert!(d.aliases.is_empty());
+    }
+
+    #[test]
+    fn qwen4_python_encoder_levels_without_a_jinja_template() {
+        let mut t = fixture("qwen4-encoding.py");
+        t.kind = TemplateKind::Python;
+        let d = discover(&t);
+        assert_eq!(d.status, Status::Ok);
+        assert_eq!(d.levels, strings(&["low", "high", "xhigh", "off"]));
+        assert_eq!(d.template_default.as_deref(), Some("high"));
+        assert!(d.thinking_switch);
+        // A Literal type alone is enough; a parameter default stands in for the map.
+        let t = ChatTemplate { kind: TemplateKind::Python, source:
+            "Effort = Literal['fast', 'deep']\nReasoningEffort = Literal['fast', 'deep']\ndef f(reasoning_effort: str = 'deep'): ...".into(),
+            ..Default::default() };
+        let d = discover(&t);
+        assert_eq!((d.levels, d.template_default), (strings(&["fast", "deep"]), Some("deep".into())));
+        let d = discover(&ChatTemplate { kind: TemplateKind::Python, source: "x = 1".into(), ..Default::default() });
+        assert_eq!(d.status, Status::NoControl);
+    }
+
+    #[test]
+    fn python_and_compat_fallbacks_only_when_no_jinja_template() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("tokenizer_config.json"), r#"{"eos_token": "<|im_end|>"}"#).unwrap();
+        std::fs::write(dir.path().join("tokenization_m.py"), "B = 1").unwrap();
+        std::fs::write(dir.path().join("encoding_m.py"), "A = 1").unwrap();
+        std::fs::write(dir.path().join("processing_m.py"), "C = 1").unwrap();
+        let t = load_template(dir.path()).unwrap();
+        assert_eq!((t.kind, t.source.as_str(), t.eos_token.as_str()), (TemplateKind::Python, "A = 1\nB = 1", "<|im_end|>"));
+        std::fs::create_dir(dir.path().join("tokenizer-compat")).unwrap();
+        std::fs::write(dir.path().join("tokenizer-compat/chat_template.jinja"), "C").unwrap();
+        let t = load_template(dir.path()).unwrap();
+        assert_eq!((t.kind, t.source.as_str()), (TemplateKind::Jinja, "C"));
+        std::fs::write(dir.path().join("chat_template.jinja"), "F").unwrap();
+        assert_eq!(load_template(dir.path()).unwrap().source, "F");
     }
 
     #[test]
@@ -698,7 +832,11 @@ mod tests {
         std::fs::write(a.join("chat_template.jinja"), tricky).unwrap();
         std::fs::write(a.join("tokenizer_config.json"), r#"{"bos_token": "<s>"}"#).unwrap();
         std::fs::write(b.join("tokenizer_config.json"), r#"{"chat_template": [{"name": "default", "template": "D"}], "eos_token": {"content": "</s>"}}"#).unwrap();
-        let dirs = vec![a.clone(), b.clone(), c.clone()];
+        let d = root.path().join("python only");
+        std::fs::create_dir_all(d.join("tokenizer-compat")).unwrap();
+        std::fs::write(d.join("encoding_q.py"), "E = ('low', 'off')").unwrap();
+        std::fs::write(d.join("tokenizer-compat/chat_template.jinja"), "K").unwrap();
+        let dirs = vec![a.clone(), b.clone(), c.clone(), d.clone()];
         let mut child = std::process::Command::new("sh").arg("-s")
             .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped())
             .spawn().unwrap();
@@ -707,11 +845,15 @@ mod tests {
         let output = child.wait_with_output().unwrap();
         assert!(output.status.success());
         let files = parse_fetch(&output.stdout);
-        assert_eq!(files.len(), 3);
+        assert_eq!(files.len(), 5);
+        assert_eq!(files[&(3, "encoding_q.py".to_string())], "E = ('low', 'off')");
+        let names: Vec<String> = files.keys().filter(|(i, _)| *i == 3).map(|(_, n)| n.clone()).collect();
+        let t = template_from(|n| files.get(&(3, n.to_string())).cloned(), &names, &d).unwrap();
+        assert_eq!((t.kind, t.source.as_str()), (TemplateKind::Jinja, "K"));
         assert_eq!(files[&(0, "chat_template.jinja".to_string())], tricky);
-        let t = template_from(|n| files.get(&(1, n.to_string())).cloned(), &b).unwrap();
+        let t = template_from(|n| files.get(&(1, n.to_string())).cloned(), &[], &b).unwrap();
         assert_eq!((t.source.as_str(), t.eos_token.as_str()), ("D", "</s>"));
-        assert!(template_from(|n| files.get(&(2, n.to_string())).cloned(), &c).is_err());
+        assert!(template_from(|n| files.get(&(2, n.to_string())).cloned(), &[], &c).is_err());
     }
 
     #[test]

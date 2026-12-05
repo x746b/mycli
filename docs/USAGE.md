@@ -294,8 +294,12 @@ For oMLX models, mycli finds the reasoning levels in each model's chat template,
 so `/reasoning` works without a hand-written profile. When a local model is
 selected, mycli asks oMLX (`/admin/api/models`, falling back to the model folders
 in `~/.omlx/settings.json`) where the model lives, reads `chat_template.jinja`
-(or the template in `tokenizer_config.json`), and renders it once per candidate
-level. A level counts when it renders without error and changes the prompt;
+(or the template in `chat_template.json` or `tokenizer_config.json`, then
+`tokenizer-compat/chat_template.jinja`), and renders it once per candidate
+level. Models with no Jinja template at all, such as Qwen4 with its remote-code
+tokenizer, are read from their Python encoder (`encoding_*.py`, `tokenization_*.py`):
+mycli takes the levels from a `*REASONING_EFFORTS*` tuple or a reasoning-effort
+`Literal[...]` and never runs the code. A level counts when it renders without error and changes the prompt;
 levels that render the same prompt are shown as aliases ("same as xhigh"), and
 the level equal to the unset prompt is marked "template default". Results are
 cached in `~/.config/mycli/reasoning.toml` and redone only when the template's
@@ -316,6 +320,13 @@ the server default. The levels offered are, in order: a profile's `reasoning_lev
 the discovered levels, then the built-in list below. A template that fails to render
 only disables discovery for that model. Numeric efforts (Inkling also accepts floats)
 are not offered.
+
+`/reasoning off` sends `none`, or `off` when the model lists `off` but not `none`
+(Qwen4 rejects `none`). A profile may list `off` in `reasoning_levels`; only
+`default` is reserved. Such models also switch thinking through the effort
+(their template refuses `enable_thinking` next to a conflicting effort), so for
+them `/thinking off` and `--no-thinking` set the effort to `off`, and `/thinking on`
+clears an `off` effort back to the model default.
 
 If oMLX runs on another machine, for example behind an SSH tunnel to `127.0.0.1:8000`,
 the model folders it reports are not on the local disk. Set `omlx_ssh` in the global

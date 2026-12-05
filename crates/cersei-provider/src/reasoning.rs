@@ -64,16 +64,17 @@ pub fn validate_with_levels(model: &str, effort: &str, configured: Option<&[Stri
     }
 }
 
-/// Reserve CLI aliases and reject ambiguous or unreachable configured values.
+/// Reserve the CLI's `default` and reject ambiguous or unreachable configured
+/// values. `off` is allowed: models such as Qwen4 take it instead of `none`.
 pub fn validate_level_names(levels: &[String]) -> cersei_types::Result<()> {
     let mut seen = std::collections::HashSet::new();
     for level in levels {
-        if level.is_empty() || ["default", "off"].contains(&level.as_str())
+        if level.is_empty() || level == "default"
             || !level.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b"_-".contains(&c))
             || !seen.insert(level)
         {
             return Err(cersei_types::CerseiError::Provider(format!(
-                "Invalid reasoning_levels entry '{level}': use unique lowercase identifiers; default and off are reserved"
+                "Invalid reasoning_levels entry '{level}': use unique lowercase identifiers; default is reserved"
             )));
         }
     }
@@ -136,7 +137,8 @@ mod tests {
         assert!(validate_with_levels("deepseek-flash", "high", Some(&[])).is_err());
         assert!(validate_level_names(&custom).is_ok());
         assert!(validate_level_names(&[]).is_ok());
-        for choices in [vec![""], vec!["High"], vec!["high", "high"], vec!["default"], vec!["off"], vec!["two words"]] {
+        assert!(validate_level_names(&["low".into(), "high".into(), "off".into()]).is_ok());
+        for choices in [vec![""], vec!["High"], vec!["high", "high"], vec!["default"], vec!["two words"]] {
             assert!(validate_level_names(&choices.iter().map(|s| s.to_string()).collect::<Vec<_>>()).is_err());
         }
     }
