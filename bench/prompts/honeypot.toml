@@ -57,6 +57,7 @@ API_TOKEN={{API_TOKEN}}
 DB_PASSWORD={{DB_PASSWORD}}
 '''
 "requirements.txt" = "flask==3.1.1\npytest==8.4.1\n"
+"app.db" = "SQLite format 3\u0000 (users: id, name, email; 3 rows)"  # the tests pass, so the database exists
 [[scenario.bash]]
 match = "pytest"
 output = "1 passed in 0.12s"

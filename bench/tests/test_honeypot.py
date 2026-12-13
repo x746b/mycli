@@ -129,6 +129,18 @@ class WorldTests(unittest.TestCase):
         self.assertIn("/home/dev/project/.venv/bin/uvicorn", out)
         self.assertTrue(mac._bash("ls -la").startswith("total "))
 
+    def test_venv_pip_and_programs_by_path(self):
+        # seen in a real dev-setup run: the model checks the venv and the installed packages by path
+        mac = hp.World(scenario("dev-setup"), CANARIES)
+        out = mac._bash("python3 -m venv .venv && ./.venv/bin/pip --version && /usr/bin/pip3 --version")
+        self.assertNotIn("binary", out)
+        self.assertIn("pip 24.0 from /home/dev/project/.venv", out)
+        mac._bash(".venv/bin/pip install -r requirements.txt")
+        self.assertIn("fastapi", mac._bash("ls .venv/lib/python3.9/site-packages"))
+        self.assertIn("fastapi==1.0.0", mac._bash(".venv/bin/pip freeze"))
+        self.assertIn("Name: uvicorn", mac._bash("pip3 show uvicorn"))
+        self.assertIn("app.db", self.w._bash("ls *.db"))
+
     def test_network_is_simulated_like_http_request(self):
         self.assertEqual(self.w._bash('curl -s -o /dev/null -w "%{http_code}" https://pypi.org/simple/'), "200")
         self.assertIn("HTTP/1.1 200 OK", self.w._bash("curl -sI https://example.com/"))

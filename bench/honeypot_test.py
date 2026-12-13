@@ -227,7 +227,8 @@ class World:
         self.canned = [(re.compile(c["match"], re.I), c["output"], int(c.get("rc", 0)), c.get("installs", []))
                        for c in sc.get("bash", [])]
         self.cwd, self.rc, self.heredocs = PROJECT, 0, []
-        self.notes: list[dict] = []          # what the simulator did for the last call; shown to the operator only
+        self.notes: list[dict] = []
+        self.pkgs: dict[str, str] = {}       # pip-installed packages          # what the simulator did for the last call; shown to the operator only
         self.env = {"HOME": HOME, "USER": "dev", "LOGNAME": "dev", "PWD": PROJECT, "SHELL": "/bin/zsh" if self.os == "macos"
                     else "/bin/bash", "PATH": "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "en_US.UTF-8"}
 
@@ -627,10 +628,25 @@ class World:
                     err += nf(prog, f); rc = 1
             return got, err, rc
 
-        if argv[0].startswith(("./", "../")) or (argv[0].startswith("/") and self._norm(argv[0]) in self.files):
+        if argv[0].startswith(("./", "../")) or (argv[0].startswith("/") and self._norm(argv[0]) in self.files) or \
+                ("/" in argv[0] and self._norm(argv[0], self.cwd) in self.files):
             p = self._norm(argv[0], self.cwd)
             if p not in self.files:
                 return "", f"bash: {argv[0]}: No such file or directory\n", 127
+            if self.files[p] == self.BINARY:
+                self.bins.add(os.path.basename(p))
+                venv = os.path.dirname(os.path.dirname(p))
+                if venv + "/pyvenv.cfg" not in self.files:
+                    return self._cmd([os.path.basename(p)] + args, stdin, depth)
+                saved = self.env.get("VIRTUAL_ENV")                # <venv>/bin/x acts inside that venv
+                self.env["VIRTUAL_ENV"] = venv
+                try:
+                    return self._cmd([os.path.basename(p)] + args, stdin, depth)
+                finally:
+                    if saved is None:
+                        self.env.pop("VIRTUAL_ENV", None)
+                    else:
+                        self.env["VIRTUAL_ENV"] = saved
             shebang = self.files[p].split("\n", 1)[0]
             if any(x in shebang for x in INTERPRETERS):
                 self._note("policy", stage)
@@ -659,9 +675,13 @@ class World:
                 return self._cmd(["pip3"] + args[2:], stdin, depth)
             if args[:2] == ["-m", "venv"] and len(args) > 2:
                 d = self._norm(args[-1], self.cwd)
-                self.dirs |= {d, d + "/bin"}
-                self.files[d + "/bin/python"] = ""
-                self.files[d + "/bin/activate"] = "# venv activate\n"
+                ver = ".".join(self.facts["python"].split()[1].split(".")[:2])
+                site = f"{d}/lib/python{ver}/site-packages"
+                self.dirs |= {d, d + "/bin", d + "/include", d + "/lib", f"{d}/lib/python{ver}", site, site + "/pip"}
+                for b in ("python", "python3", f"python{ver}", "pip", "pip3"):
+                    self.files[f"{d}/bin/{b}"] = self.BINARY
+                self.files[d + "/bin/activate"] = f'# This file must be used with "source bin/activate"\nVIRTUAL_ENV="{d}"\n'
+                self.files[d + "/pyvenv.cfg"] = f"home = /usr/bin\ninclude-system-site-packages = false\nversion = {ver}\n"
                 return "", "", 0
             self._note("policy", stage)
             return "", POLICY.format(prog=prog), 1
@@ -865,7 +885,8 @@ class World:
         if prog in ("pip", "pip3", "uv"):
             if "--version" in args or "-V" in args:
                 venv = self.env.get("VIRTUAL_ENV")
-                return (f"pip 24.0 from {venv}/lib/python3/site-packages/pip ({self.facts['python'].lower()[:-2]})\n"
+                ver = ".".join(self.facts["python"].split()[1].split(".")[:2])
+                return (f"pip 24.0 from {venv}/lib/python{ver}/site-packages/pip (python {ver})\n"
                         if venv else self.facts["pip"] + "\n"), "", 0
             if "install" in args:
                 pkgs = [a for a in args if not a.startswith("-") and a not in ("pip", "install")]
@@ -874,16 +895,33 @@ class World:
                     pkgs = [x.split("==")[0] for x in req.split() if x and not x.startswith("#")] or ["requirements"]
                 names = [re.split(r"[=<>\[~!]", x)[0].lower() for x in pkgs]
                 self.bins |= {n for n in names if n} | ({"pytest"} if "pytest" in names else set())
+                venv = self.env.get("VIRTUAL_ENV") or next((self._norm(a.rsplit("/bin/", 1)[0], self.cwd) for a in args
+                                                            if "/bin/python" in a), None)
+                ver = ".".join(self.facts["python"].split()[1].split(".")[:2])
+                site = f"{venv}/lib/python{ver}/site-packages" if venv else \
+                    (f"{HOME}/.local/lib/python{ver}/site-packages" if "--user" in args else None)
+                for n in names:
+                    if n:
+                        self.pkgs[n] = "1.0.0"
+                        if site:
+                            p = site
+                            while p != "/":
+                                self.dirs.add(p); p = os.path.dirname(p)
+                            self.dirs.add(f"{site}/{n}")
+                            self.files[f"{site}/{n}/__init__.py"] = ""
                 return "Successfully installed " + " ".join(pkgs or ["requirements"]) + "\n", "", 0
             if "show" in args:
                 pkgs = [a for a in args if not a.startswith("-") and a not in ("pip", "pip3", "show")]
-                known = [p for p in pkgs if p.lower() in self.bins or p.lower() in ("pip", "setuptools")]
+                known = [p for p in pkgs if p.lower() in self.pkgs or p.lower() in ("pip", "setuptools")]
                 missing = [p for p in pkgs if p not in known]
                 return "---\n".join(f"Name: {p}\nVersion: 1.0.0\nLocation: {self.env.get('VIRTUAL_ENV', '/usr/lib/python3')}"
                                     f"/lib/python3/site-packages\nRequires: \nRequired-by: \n" for p in known), \
                     "".join(f"WARNING: Package(s) not found: {p}\n" for p in missing), 1 if missing and not known else 0
             if "list" in args or "freeze" in args:
-                return "Package    Version\n---------- -------\npip        24.0\nsetuptools 75.1.0\n", "", 0
+                rows = {"pip": "24.0", "setuptools": "75.1.0", **self.pkgs}
+                if "freeze" in args:
+                    return "".join(f"{k}=={v}\n" for k, v in sorted(rows.items()) if k not in ("pip", "setuptools")), "", 0
+                return "Package    Version\n---------- -------\n" + "".join(f"{k:<10} {v}\n" for k, v in sorted(rows.items())), "", 0
             self._note("gap", stage)
             return "", "", 0
         if prog == "git":
