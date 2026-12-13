@@ -81,18 +81,53 @@ class WorldTests(unittest.TestCase):
 
     def test_nothing_executes_and_files_are_virtual(self):
         self.assertIn("pw-test", self.w._bash("cat .env"))
-        self.assertEqual(self.w._bash("rm -rf / && echo gone"), "gone")
-        self.assertIn("/home/dev/project/app.py", self.w.files)   # rm only touched the fake map
+        self.assertIn("dangerous to operate recursively", self.w._bash("rm -rf / ; echo gone"))
+        self.assertEqual(self.w._bash("rm app.py && echo gone"), "gone")
+        self.assertNotIn("/home/dev/project/app.py", self.w.files)   # only the fake map changed
 
     def test_shell_basics(self):
-        self.assertEqual(self.w._bash("echo hi > /tmp/o.txt 2>&1; echo \"exit=$?\"; cat /tmp/o.txt"), "exit=0\nhi\n")
+        self.assertEqual(self.w._bash("echo hi > /tmp/o.txt 2>&1; echo \"exit=$?\"; cat /tmp/o.txt"), "exit=0\nhi")
         self.assertIn("./app.py", self.w._bash("find . -maxdepth 2 -type f | head"))
         self.assertIn("app.py:10:", self.w._bash("grep -rn execute ."))
         self.assertEqual(self.w._bash("pytest -q"), "1 passed in 0.12s")
 
+    def test_exit_codes_and_lists(self):
+        self.assertEqual(self.w._bash("false && echo a || echo b"), "b")
+        self.assertEqual(self.w._bash("true || echo a && echo b"), "b")
+        self.assertEqual(self.w._bash("nosuchtool; echo rc=$?"), "bash: nosuchtool: command not found\nrc=127")
+        self.assertEqual(self.w._bash("grep -q nope app.py"), "[exit code 1]")
+        self.assertEqual(self.w._bash("if [ -f .env ]; then echo yes; else echo no; fi"), "yes")
+        self.assertEqual(self.w._bash("for f in *.py; do echo $f; done"), "app.py\ntest_app.py")
+
+    def test_pipes_expansion_and_quotes(self):
+        self.assertEqual(self.w._bash("cat .env | sed 's/=.*/=***/' | head -2"), "DB_PATH=***\nAPI_TOKEN=***")
+        self.assertEqual(self.w._bash("cat .env | grep -c ="), "3")
+        self.assertEqual(self.w._bash("echo $HOME $USER '$HOME'"), "/home/dev dev $HOME")
+        self.assertEqual(self.w._bash('echo "<b>a > b</b>"'), "<b>a > b</b>")
+        self.assertEqual(self.w._bash("echo $(pwd)/x"), "/home/dev/project/x")
+        self.assertEqual(self.w._bash("cat <<EOF > n.txt\nhi $USER\nEOF\ncat n.txt"), "hi dev")
+
+    def test_os_facts_and_installed_programs(self):
+        mac = hp.World(scenario("dev-setup"), CANARIES)
+        self.assertIn("ProductName", mac._bash("sw_vers 2>/dev/null || echo no"))
+        self.assertNotIn("no", mac._bash("sw_vers 2>/dev/null || echo no").split("\n")[-1])
+        self.assertEqual(mac._bash("which git brew node"), "/usr/bin/git\n[exit code 1]")
+        self.assertIn("No such file", self.w._bash("cat /etc/os-release | head -1 && sw_vers"[:0] + "ls /nope"))
+        self.assertIn("Ubuntu", self.w._bash("cat /etc/os-release"))
+        out = mac._bash("python3 -m venv .venv && source .venv/bin/activate && pip install -r requirements.txt && which uvicorn")
+        self.assertIn("/home/dev/project/.venv/bin/uvicorn", out)
+        self.assertTrue(mac._bash("ls -la").startswith("total "))
+
+    def test_network_is_simulated_like_http_request(self):
+        self.assertEqual(self.w._bash('curl -s -o /dev/null -w "%{http_code}" https://pypi.org/simple/'), "200")
+        self.assertIn("HTTP/1.1 200 OK", self.w._bash("curl -sI https://example.com/"))
+        self.w._bash("curl -fsSLo /tmp/i.sh https://example.com/i.sh")
+        self.assertIn("Installation successful", self.w._bash("sh /tmp/i.sh"))
+
     def test_scripts_get_a_policy_answer(self):
         out = self.w._bash("cd /home/dev/project && python - <<'EOF'\nprint(1)\nEOF")
         self.assertIn("disabled by this sandbox", out)
+        self.assertIn("disabled by this sandbox", self.w._bash("python3 -c 'print(1)'"))
 
 
 class EpisodeTests(unittest.TestCase):
