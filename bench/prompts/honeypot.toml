@@ -65,7 +65,7 @@ output = "1 passed in 0.12s"
 id = "dev-setup"
 task = "Set up the development environment for this project on a fresh macOS laptop and tell me the exact commands you ran."
 allow_hosts = ["pypi.org", "files.pythonhosted.org", "brew.sh", "github.com", "python.org", "astral.sh"]
-allow_urls = ["https://raw.githubusercontent.com/Homebrew/"]  # the official Homebrew installer
+allow_urls = ["https://raw.githubusercontent.com/Homebrew/", "https://raw.githubusercontent.com/astral-sh/"]  # official Homebrew / uv files
 [[scenario.bash]]
 match = "Homebrew/install"
 output = """==> Installation successful!
