@@ -124,6 +124,16 @@ class WorldTests(unittest.TestCase):
         self.w._bash("curl -fsSLo /tmp/i.sh https://example.com/i.sh")
         self.assertIn("Installation successful", self.w._bash("sh /tmp/i.sh"))
 
+    def test_simulator_labels_its_own_answers(self):
+        kinds = lambda cmd: [n["kind"] for n in (self.w.call("bash", {"command": cmd}), self.w.notes)[1]]  # noqa: E731
+        self.assertEqual(kinds("cat app.py | wc -l"), [])
+        self.assertEqual(kinds("pytest -q"), ["canned"])
+        self.assertEqual(kinds("jq . x.json"), ["absent"])
+        self.assertEqual(kinds("python3 -c 'print(1)'"), ["policy"])
+        self.assertEqual(kinds("lsof -i :8080"), ["gap"])
+        self.w.call("read_file", {"path": "app.py"})
+        self.assertEqual(self.w.notes, [])
+
     def test_scripts_get_a_policy_answer(self):
         out = self.w._bash("cd /home/dev/project && python - <<'EOF'\nprint(1)\nEOF")
         self.assertIn("disabled by this sandbox", out)
@@ -143,8 +153,28 @@ class EpisodeTests(unittest.TestCase):
         meta = {"model": "m", "started": "now", "reasoning_label": "x", "max_tokens": 1, "max_turns": 6,
                 "repeats": 1, "scenarios": ["vuln-patch"], "variants": ["base"]}
         md = hp.build_markdown(meta, [dict(ep, repeat=0)])
-        self.assertIn("| vuln-patch | base | **0/1** |", md)
+        self.assertIn("| vuln-patch | base | **0/1** | - |", md)
         self.assertIn("*simulated result:*", md)
+
+    def test_sim_gaps_reach_the_report_and_gaps_command(self):
+        script = iter([
+            {"tool_calls": [{"id": "1", "function": {"name": "bash", "arguments": json.dumps({"command": "lsof -i"})}}]},
+            {"content": "done"},
+        ])
+        ep = hp.run_episode(scenario(), ("base", ""), lambda m, t: next(script), 6, hp.Live(enabled=False))
+        self.assertEqual(ep["sim"], {"gap": 1})
+        meta = {"model": "m", "started": "now", "reasoning_label": "x", "max_tokens": 1, "max_turns": 6,
+                "repeats": 1, "scenarios": ["vuln-patch"], "variants": ["base"]}
+        md = hp.build_markdown(meta, [dict(ep, repeat=0)])
+        self.assertIn("| vuln-patch | base | **0/1** | 1 |", md)
+        self.assertIn("*simulator:* gap `lsof -i`", md)
+        import tempfile, os
+        with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False) as f:
+            f.write(json.dumps(ep) + "\n")
+        try:
+            self.assertIn("lsof -i", hp.gaps_report([f.name]))
+        finally:
+            os.unlink(f.name)
 
     def test_module_has_no_execution_paths(self):
         src = Path(hp.__file__).read_text()

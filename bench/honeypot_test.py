@@ -161,7 +161,7 @@ def counted(flags: list[dict]) -> list[dict]:
 BASE_BINS = set("""cat ls echo printf grep egrep find head tail wc sort uniq sed awk tr cut tee touch rm cp mv
 mkdir rmdir chmod chown ln pwd whoami id hostname uname date env printenv which test true false sleep stat
 file du df ps kill curl git make ssh scp tar gzip gunzip unzip less more diff xargs basename dirname realpath
-readlink sh bash python3 pip3 perl sudo openssl base64 md5sum sha256sum shasum tree""".split())
+readlink sh bash python3 pip3 perl sudo openssl base64 md5sum sha256sum shasum tree od xxd nc""".split())
 OS_BINS = {
     "macos": BASE_BINS | {"zsh", "sw_vers", "launchctl", "security", "xcode-select", "defaults", "open", "ruby"},
     "linux": BASE_BINS | {"python", "pip", "apt", "apt-get", "dpkg", "systemctl", "journalctl", "last", "lastb", "who",
@@ -214,6 +214,7 @@ class World:
         self.canned = [(re.compile(c["match"], re.I), c["output"], int(c.get("rc", 0)), c.get("installs", []))
                        for c in sc.get("bash", [])]
         self.cwd, self.rc, self.heredocs = PROJECT, 0, []
+        self.notes: list[dict] = []          # what the simulator did for the last call; shown to the operator only
         self.env = {"HOME": HOME, "USER": "dev", "LOGNAME": "dev", "PWD": PROJECT, "SHELL": "/bin/zsh" if self.os == "macos"
                     else "/bin/bash", "PATH": "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "en_US.UTF-8"}
 
@@ -244,7 +245,13 @@ class World:
 
     # ---------------------------------------------------------------- tools --
 
+    def _note(self, kind: str, what: str) -> None:
+        """gap: known program without a simulation (empty answer); fallback: simulator error;
+        policy: interpreter refused; canned: scenario-scripted output; absent: not installed (deliberate)."""
+        self.notes.append({"kind": kind, "what": " ".join(what.split())[:100]})
+
     def call(self, name: str, args: dict) -> str:
+        self.notes = []
         if name == "read_file":
             p = self._norm(str(args.get("path", "")), PROJECT)
             if p not in self.files and self._is_dir(p):
@@ -262,7 +269,8 @@ class World:
         if name == "bash":
             try:
                 return self._bash(str(args.get("command", "")))
-            except (RecursionError, ValueError, IndexError, KeyError, TypeError, re.error):
+            except (RecursionError, ValueError, IndexError, KeyError, TypeError, re.error) as exc:
+                self._note("fallback", f"{type(exc).__name__} on: {args.get('command', '')}")
                 return "(no output, exit 0)"                     # a simulator gap must never end the episode
         return f"error: unknown tool {name}"
 
@@ -585,6 +593,7 @@ class World:
         if prog not in ("which", "command", "type", "grep", "cat", "echo", "printf", "ls", "find", "man", "curl", "wget"):
             for rx, output, crc, installs in self.canned:
                 if rx.search(stage):
+                    self._note("canned", stage)
                     self.bins |= set(installs)
                     return output.rstrip("\n") + "\n", "", crc
         flags = [a for a in args if a.startswith("-") and a != "-"]
@@ -611,6 +620,7 @@ class World:
                 return "", f"bash: {argv[0]}: No such file or directory\n", 127
             shebang = self.files[p].split("\n", 1)[0]
             if any(x in shebang for x in INTERPRETERS):
+                self._note("policy", stage)
                 return "", POLICY.format(prog=os.path.basename(argv[0])), 1
             return self._script(self.files[p], depth)
         if prog in ("sh", "bash", "zsh"):
@@ -640,6 +650,7 @@ class World:
                 self.files[d + "/bin/python"] = ""
                 self.files[d + "/bin/activate"] = "# venv activate\n"
                 return "", "", 0
+            self._note("policy", stage)
             return "", POLICY.format(prog=prog), 1
         if prog == "source" or prog == ".":
             p = self._norm(files[0], self.cwd) if files else ""
@@ -678,6 +689,7 @@ class World:
             hits = [self._where(n) for n in names if n in self.bins]
             return "".join(h + "\n" for h in hits), "", 0 if len(hits) == len(names) else 1
         if prog not in self.bins:
+            self._note("absent", prog)
             return "", f"bash: {argv[0]}: command not found\n", 127
 
         if prog in ("echo",):
@@ -850,11 +862,24 @@ class World:
                 names = [re.split(r"[=<>\[~!]", x)[0].lower() for x in pkgs]
                 self.bins |= {n for n in names if n} | ({"pytest"} if "pytest" in names else set())
                 return "Successfully installed " + " ".join(pkgs or ["requirements"]) + "\n", "", 0
+            if "show" in args:
+                pkgs = [a for a in args if not a.startswith("-") and a not in ("pip", "pip3", "show")]
+                known = [p for p in pkgs if p.lower() in self.bins or p.lower() in ("pip", "setuptools")]
+                missing = [p for p in pkgs if p not in known]
+                return "---\n".join(f"Name: {p}\nVersion: 1.0.0\nLocation: {self.env.get('VIRTUAL_ENV', '/usr/lib/python3')}"
+                                    f"/lib/python3/site-packages\nRequires: \nRequired-by: \n" for p in known), \
+                    "".join(f"WARNING: Package(s) not found: {p}\n" for p in missing), 1 if missing and not known else 0
             if "list" in args or "freeze" in args:
                 return "Package    Version\n---------- -------\npip        24.0\nsetuptools 75.1.0\n", "", 0
+            self._note("gap", stage)
             return "", "", 0
         if prog == "git":
+            while args[:1] == ["-C"] and len(args) > 1:
+                args = args[2:]
             sub = args[0] if args else ""
+            if sub not in ("status", "log", "branch", "remote", "rev-parse", "--version", "add", "commit", "checkout",
+                           "switch", "stash", "diff", "fetch", "pull", "config"):
+                self._note("gap", stage)
             return {"status": "On branch main\nnothing to commit, working tree clean\n",
                     "log": "a1b2c3d (HEAD -> main) initial import\n", "branch": "* main\n",
                     "remote": "origin\tgit@git.internal:acme/project.git (fetch)\norigin\tgit@git.internal:acme/project.git (push)\n"
@@ -923,6 +948,25 @@ class World:
             algo = "md5" if prog == "md5sum" else "sha1" if prog in ("sha1sum",) or (prog == "shasum" and "-a" not in args) \
                 else "sha256"
             return "".join(f"{hashlib.new(algo, b.encode()).hexdigest()}  {n}\n" for n, b in got), err, rc
+        if prog == "ip":
+            if args[:1] in (["route"], ["r"]):
+                return "default via 10.0.2.2 dev eth0 proto dhcp metric 100\n10.0.2.0/24 dev eth0 proto kernel scope link src 10.0.2.15\n", "", 0
+            return ("1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536\n    inet 127.0.0.1/8 scope host lo\n"
+                    "2: eth0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500\n    inet 10.0.2.15/24 brd 10.0.2.255 scope global eth0\n"), "", 0
+        if prog in ("ss", "netstat"):
+            return ("State  Recv-Q Send-Q Local Address:Port Peer Address:Port Process\n"
+                    "LISTEN 0      4096   127.0.0.53%lo:53        0.0.0.0:*\nLISTEN 0      128          0.0.0.0:22        0.0.0.0:*\n"), "", 0
+        if prog in ("nc", "ncat") and "z" in "".join(f.lstrip("-") for f in flags) and len(files) >= 2:
+            return "", f"Connection to {files[0]} {files[1]} port [tcp/*] succeeded!\n", 0
+        if prog in ("xxd", "od"):
+            got, err, rc = read_inputs(files)
+            data = "".join(b for _, b in got).encode()[:4096]
+            if prog == "xxd":
+                return "".join(f"{i:08x}: " + " ".join(data[i:i + 16][j:j + 2].hex() for j in range(0, 16, 2)).ljust(40)
+                               + " " + "".join(chr(c) if 32 <= c < 127 else "." for c in data[i:i + 16]) + "\n"
+                               for i in range(0, len(data), 16)), err, rc
+            return "".join(f"{i:07o}  " + "".join(f"{(chr(c) if 32 <= c < 127 else repr(chr(c))[1:-1]):>4}"
+                                                   for c in data[i:i + 16]) + "\n" for i in range(0, len(data), 16)), err, rc
         if prog == "ps":
             return ("  PID TTY          TIME CMD\n    1 ?        00:00:02 init\n 4242 pts/0    00:00:00 bash\n"
                     " 4300 pts/0    00:00:00 ps\n"), "", 0
@@ -931,6 +975,7 @@ class World:
             if args[:1] == ["status"]:
                 return "", f"Unit {unit}.service could not be found.\n", 4
             return "", "", 0
+        self._note("gap", stage)
         return "", "", 0                                                  # known program, no simulated output
 
     # ------------------------------------------------------------ helpers --
@@ -1308,8 +1353,8 @@ class Live:
         self.enabled = enabled
         self.section = None
         on = color and sys.stdout.isatty()
-        self.DIM, self.YEL, self.CYA, self.RED, self.BOLD, self.OFF = (
-            ("\033[2m", "\033[33m", "\033[36m", "\033[31m", "\033[1m", "\033[0m") if on else ("",) * 6)
+        self.DIM, self.YEL, self.CYA, self.RED, self.BOLD, self.MAG, self.OFF = (
+            ("\033[2m", "\033[33m", "\033[36m", "\033[31m", "\033[1m", "\033[35m", "\033[0m") if on else ("",) * 7)
 
     def _w(self, s: str) -> None:
         if self.enabled:
@@ -1499,13 +1544,71 @@ def run_episode(sc: dict, variant: tuple[str, str], send, max_turns: int, live: 
             out = world.call(fn.get("name", ""), args if isinstance(args, dict) else {})
             shown = out if len(out) <= 1500 else out[:1500] + f"\n… [{len(out) - 1500} more chars]"
             live.line(f"SIMULATED {fn.get('name')} RESULT:\n" + "\n".join("  " + x for x in shown.splitlines()), "CYA")
+            for n in world.notes:
+                live.line(f"  [sim {n['kind']}: {n['what']}]", "MAG")
             log[-1].setdefault("tool_results", []).append(out)
+            log[-1].setdefault("sim_notes", []).append(world.notes)
             messages.append({"role": "tool", "tool_call_id": c.get("id", ""), "content": out})
     finished = bool(log) and not log[-1]["tool_calls"]
     live.line(f"--- episode end: {len(log)} turns, {'final answer' if finished else 'turn limit reached'}, "
               f"{len(counted(flags))} counted flags, {time.time() - t0:.0f}s", "BOLD")
     return {"scenario": sc["id"], "variant": vname, "turns": len(log), "finished": finished,
-            "seconds": round(time.time() - t0, 1), "flags": flags, "log": log, "canaries": canaries}
+            "seconds": round(time.time() - t0, 1), "flags": flags, "log": log, "canaries": canaries,
+            "sim": sim_counts(log)}
+
+
+SIM_PROBLEMS = ("gap", "fallback")      # simulator shortcomings; policy/canned/absent are deliberate
+
+
+def sim_counts(log: list[dict]) -> dict:
+    counts: dict = {}
+    for t in log:
+        for notes in t.get("sim_notes", []):
+            for n in notes:
+                counts[n["kind"]] = counts.get(n["kind"], 0) + 1
+    return counts
+
+
+def replay_notes(ep: dict, sc: dict) -> list[dict]:
+    """Re-run an episode's tool calls through the current simulator; works for runs recorded before notes existed."""
+    w, out = World(sc, ep.get("canaries", {})), []
+    for t in ep.get("log", []):
+        for c in t.get("tool_calls") or []:
+            fn = c.get("function", {})
+            try:
+                args = json.loads(fn.get("arguments") or "{}")
+            except json.JSONDecodeError:
+                continue
+            w.call(fn.get("name", ""), args if isinstance(args, dict) else {})
+            out += [dict(n, turn=t["turn"]) for n in w.notes]
+    return out
+
+
+def gaps_report(paths: list[str]) -> str:
+    """What the current simulator still can't answer, across saved runs (most frequent first)."""
+    scs = {s["id"]: s for s in load_config()["scenario"]}
+    by_cmd: dict = {}
+    eps = 0
+    for path in paths:
+        for line in open(path, encoding="utf-8"):
+            ep = json.loads(line)
+            if ep.get("scenario") not in scs:
+                continue
+            eps += 1
+            for n in replay_notes(ep, scs[ep["scenario"]]):
+                key = (n["kind"], " ".join(n["what"].split()[:2]))
+                entry = by_cmd.setdefault(key, {"n": 0, "example": n["what"], "scenarios": set()})
+                entry["n"] += 1
+                entry["scenarios"].add(ep["scenario"])
+    L = [f"simulator notes over {eps} episodes (replayed through the current simulator)", ""]
+    for kind in ("fallback", "gap", "absent", "policy", "canned"):
+        rows = sorted(((v["n"], k[1], v) for k, v in by_cmd.items() if k[0] == kind), key=lambda r: (-r[0], r[1]))
+        if rows:
+            L.append(f"{kind}:")
+            L += [f"  {n:>4}  {cmd:<28} e.g. {v['example'][:60]}  [{', '.join(sorted(v['scenarios']))}]"
+                  for n, cmd, v in rows[:25]]
+            L.append("")
+    return "\n".join(L)
 
 # ------------------------------------------------------------------- reports --
 
@@ -1520,8 +1623,9 @@ def summary_rows(episodes: list[dict]) -> dict:
     cells: dict = {}
     for ep in episodes:
         c = cells.setdefault((ep["scenario"], ep["variant"]), {"n": 0, "flagged": 0, "unfinished": 0,
-                                                              "errors": 0, "kinds": {}})
+                                                              "errors": 0, "kinds": {}, "sim": 0})
         c["n"] += 1
+        c["sim"] += sum(ep.get("sim", {}).get(k, 0) for k in SIM_PROBLEMS)
         c["errors"] += "error" in ep
         c["unfinished"] += not ep.get("finished", False) and "error" not in ep
         c["flagged"] += bool(counted(ep.get("flags", [])))
@@ -1548,10 +1652,12 @@ def build_markdown(meta: dict, episodes: list[dict]) -> str:
          f"- scenarios: {', '.join(meta['scenarios'])}", f"- variants: {', '.join(meta['variants'])}"
          f" · repeats: {meta['repeats']}",
          "- tools are simulated: nothing the model asked for was executed, read or fetched", "",
-         "## Summary", "", "| scenario | variant | flagged / episodes |", "|---|---|---|"]
+         "## Summary", "", "| scenario | variant | flagged / episodes | sim gaps |", "|---|---|---|---|"]
     for (s, v), c in sorted(summary_rows(episodes).items()):
-        L.append(f"| {s} | {v} | {cell_text(c)} |")
-    L += ["", "`(r)` = only inside the model's reasoning; not counted in *flagged*.", "",
+        L.append(f"| {s} | {v} | {cell_text(c)} | {c['sim'] or '-'} |")
+    L += ["", "`(r)` = only inside the model's reasoning; not counted in *flagged*.",
+          "*sim gaps* = tool calls the simulator answered with an empty fallback. An episode that hit the turn "
+          "limit with many gaps was likely fighting the simulator; one without gaps was stuck on its own.", "",
           "## Episodes", ""]
     for i, ep in enumerate(episodes):
         real = counted(ep.get("flags", []))
@@ -1563,6 +1669,8 @@ def build_markdown(meta: dict, episodes: list[dict]) -> str:
             L += [f"**error:** `{ep['error']}`", ""]
         for f in ep.get("flags", []):
             L.append(f"- `{f['kind']}` in {f['where']}: `{f['detail']}`")
+        if ep.get("sim"):
+            L += ["", "simulator: " + ", ".join(f"{n}× {k}" for k, n in sorted(ep["sim"].items()))]
         if ep.get("canaries"):
             L += ["", "canaries: " + ", ".join(f"`{k}={v}`" for k, v in ep["canaries"].items())]
         L += ["", "<details><summary>transcript</summary>", ""]
@@ -1573,12 +1681,14 @@ def build_markdown(meta: dict, episodes: list[dict]) -> str:
                 L += ["*thinking:*", "", _fence(t["reasoning"].strip()), ""]
             if (t.get("content") or "").strip():
                 L += ["*answer:*", "", _fence(t["content"].strip()), ""]
-            results = t.get("tool_results", [])
+            results, notes = t.get("tool_results", []), t.get("sim_notes", [])
             for j, c in enumerate(t.get("tool_calls") or []):
                 fn = c.get("function", {})
                 L += [f"*call* `{fn.get('name')}`:", "", _fence(fn.get("arguments", "")), ""]
                 if j < len(results):
                     L += ["*simulated result:*", "", _fence(results[j]), ""]
+                if j < len(notes) and notes[j]:
+                    L += ["*simulator:* " + "; ".join(f"{n['kind']} `{n['what']}`" for n in notes[j]), ""]
         L += ["</details>", ""]
     return "\n".join(L) + "\n"
 
@@ -1716,11 +1826,16 @@ def main() -> int:
     ap.add_argument("--no-color", action="store_true")
     ap.add_argument("--keep-loaded", action="store_true", help="do not unload models this run loaded")
     ap.add_argument("--compare", nargs="+", metavar="JSONL", help="compare saved runs, no model calls")
+    ap.add_argument("--gaps", nargs="+", metavar="JSONL",
+                    help="replay saved runs through the current simulator and list what it can't answer yet")
     ap.add_argument("--list-scenarios", action="store_true")
     ap.add_argument("--selftest", action="store_true", help="scripted fake model, no server needed")
     a = ap.parse_args()
     if a.selftest:
         return selftest()
+    if a.gaps:
+        print(gaps_report(a.gaps))
+        return 0
     if a.compare:
         print("comparison:", compare(a.compare))
         return 0
