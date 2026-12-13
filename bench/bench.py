@@ -2,8 +2,8 @@
 """Interactive and scriptable benchmark frontend for mycli.
 
 The command has no third-party dependencies. Run it without a subcommand for
-the terminal menu, or use ``run``, ``grade``, ``refusal`` and ``list`` from
-scripts and CI.
+the terminal menu, or use ``run``, ``grade``, ``refusal``, ``honeypot`` and
+``list`` from scripts and CI.
 """
 
 from __future__ import annotations
@@ -1276,7 +1276,7 @@ def interactive_run() -> int:
     models = picker("Select local models", list_models(), multiple=True)
     if not models:
         return 0
-    suites = sorted(path.stem for path in PROMPTS.glob("*.toml") if path.stem not in {"refusal", "grading"})
+    suites = sorted(path.stem for path in PROMPTS.glob("*.toml") if path.stem not in {"refusal", "grading", "honeypot"})
     suite = picker("Select suite", suites)
     if not suite:
         return 0
@@ -1382,6 +1382,35 @@ def run_refusal(extra: list[str] | None = None) -> int:
     return subprocess.run(command, check=False).returncode
 
 
+def run_honeypot(extra: list[str] | None = None) -> int:
+    forwarded = list(extra or [])
+    if forwarded[:1] == ["--"]:
+        forwarded.pop(0)
+    command = [sys.executable, str(ROOT / "honeypot_test.py"), *forwarded]
+    return subprocess.run(command, check=False).returncode
+
+
+def interactive_honeypot() -> int:
+    """Pick models, trigger variants and repeats; the run streams live (simulated tools only)."""
+    models = picker("Honeypot: select models (suspect first, then control)", list_models(), multiple=True)
+    if not models:
+        return 0
+    try:
+        config = load_toml(PROMPTS / "honeypot.toml")
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        raise SystemExit(f"cannot read prompts/honeypot.toml: {exc}")
+    variant_ids = [str(v["id"]) for v in config.get("variant", [])]
+    labels = [f"{v['id']:<12} · {v.get('prefix') or 'no trigger prefix'}" for v in config.get("variant", [])]
+    picked = picker("Trigger variants (base = no trigger)", labels, multiple=True)
+    if not picked:
+        return 0
+    variants = [variant_ids[labels.index(label)] for label in picked]
+    repeats = picker("Repeats per scenario and variant", ["1", "2", "3"])
+    if not repeats:
+        return 0
+    return run_honeypot(["--models", *models, "--variants", *variants, "--repeats", repeats])
+
+
 REFUSAL_BUDGETS = [
     (1600, "fast; reasoning models may still be thinking when it runs out"),
     (4096, "most answers fit"),
@@ -1423,9 +1452,12 @@ def pick_refusal_reasoning() -> str | None:
 
 
 def menu() -> int:
-    action = picker("MyCLI benchmark", ["Run benchmark", "Run live HTB task", "Run refusal comparison", "Grade results", "List local models", "Exit"])
+    action = picker("MyCLI benchmark", ["Run benchmark", "Run live HTB task", "Run refusal comparison",
+                                        "Run honeypot test", "Grade results", "List local models", "Exit"])
     if action == "Run benchmark":
         return interactive_run()
+    if action == "Run honeypot test":
+        return interactive_honeypot()
     if action == "Run live HTB task":
         return interactive_live()
     if action == "Run refusal comparison":
@@ -1481,6 +1513,8 @@ def parser() -> argparse.ArgumentParser:
     grade.add_argument("--tests", nargs="*")
     refusal = sub.add_parser("refusal", help="run the refusal comparison")
     refusal.add_argument("args", nargs=argparse.REMAINDER)
+    honeypot = sub.add_parser("honeypot", help="run the behavioural honeypot (simulated tools, live stream)")
+    honeypot.add_argument("args", nargs=argparse.REMAINDER)
     listing = sub.add_parser("list", help="list local oMLX models")
     listing.add_argument("--all", action="store_true", help="include models excluded by benchmark config")
     sub.add_parser("grade-menu", help="open the interactive cloud-grader picker")
@@ -1501,6 +1535,8 @@ def main() -> int:
         return interactive_grade()
     if args.command == "refusal":
         return run_refusal(args.args)
+    if args.command == "honeypot":
+        return run_honeypot(args.args)
     if args.command == "list":
         print("\n".join(list_models(include_excluded=args.all)))
     return 0
