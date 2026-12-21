@@ -13,6 +13,7 @@ what the model can handle, plug in MCP servers, and benchmark the results.
 - **You stay in control.**
   - System prompts and personas are plain TOML you edit and reload live
   - Every tool call can need your approval
+  - Commands and file tools run in a [sandbox](docs/USAGE.md#sandbox) limited to your project
   - Zero telemetry: MyCLI only talks to the servers and tools you configure
 - **Tool tiers** (`simple` / `medium` / `full`) match tool complexity to the model.
 - **Hot switching** between local models, local profiles and cloud providers keeps the conversation.

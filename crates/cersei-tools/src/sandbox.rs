@@ -76,9 +76,11 @@ fn new_session() -> Result<tempfile::TempDir, String> {
     // Not under /tmp, which the sandbox replaces.
     use std::os::unix::fs::PermissionsExt;
     remove_stale();
+    // A link on macOS; rules compare resolved paths.
+    let base = Path::new("/var/tmp").canonicalize().unwrap_or_else(|_| "/var/tmp".into());
     let make = || -> std::io::Result<tempfile::TempDir> {
         let dir = tempfile::Builder::new().prefix(&format!("{SESSION_PREFIX}{}-", std::process::id()))
-            .permissions(std::fs::Permissions::from_mode(0o700)).tempdir_in("/var/tmp")?;
+            .permissions(std::fs::Permissions::from_mode(0o700)).tempdir_in(&base)?;
         for name in ["tmp", "home", "run", "out", "empty-dir"] { std::fs::create_dir(dir.path().join(name))?; }
         std::fs::write(dir.path().join("empty-file"), "")?;
         Ok(dir)
@@ -165,6 +167,7 @@ impl Policy {
         if MACOS {
             // Seatbelt cannot substitute directories, so /tmp stays shared.
             rules.push(("/private/tmp".into(), Rule::Write));
+            rules.push((session.path().join("tmp"), Rule::Write));
         } else {
             rules.push(("/tmp".into(), Rule::Private("tmp")));
             if runtime.is_dir() { rules.push((runtime, Rule::Private("run"))); }

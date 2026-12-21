@@ -264,6 +264,9 @@ hide = ["/opt/cc-proxy-router/config.toml"]
 write = ["~/loot"]
 ```
 
+On macOS the sandbox is `sandbox-exec`: hidden files and writes in home give errors, `/tmp` is
+shared, and other processes stay visible.
+
 Linux needs bubblewrap (`sudo apt install bubblewrap`). If the sandbox cannot start, commands
 are refused rather than run without it. MCP servers and hooks run outside; `sandbox = true` in
 a server's table puts it inside. Benchmarks run with `--no-sandbox`.
