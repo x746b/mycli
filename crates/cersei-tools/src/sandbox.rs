@@ -332,6 +332,8 @@ pub fn command(program: &str, args: &[&str], cwd: &Path) -> Result<Command, Stri
     if MACOS {
         command.current_dir(policy.host_path(cwd, Access::Read).unwrap_or_else(|_| policy.cwd.clone()));
         command.env("TMPDIR", policy.session.path().join("tmp"));
+        // Apple's Python otherwise caches bytecode in ~/Library/Caches.
+        command.env("PYTHONPYCACHEPREFIX", policy.session.path().join("tmp/pycache"));
     }
     for (name, _) in std::env::vars_os() {
         if withheld(&name.to_string_lossy()) { command.env_remove(name); }
