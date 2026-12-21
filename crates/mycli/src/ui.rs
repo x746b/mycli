@@ -310,6 +310,14 @@ pub fn tool_summary(name: &str, input: &serde_json::Value, max: usize) -> String
     truncate(&flat, max)
 }
 
+/// The file a tool call is about, for linking.
+pub fn tool_path<'a>(name: &str, input: &'a serde_json::Value) -> Option<&'a str> {
+    match name {
+        "Read" | "file_read" | "Write" | "file_write" | "Edit" | "file_edit" => input.get("file_path")?.as_str(),
+        _ => None,
+    }
+}
+
 fn str_field(input: &serde_json::Value, key: &str) -> String {
     input
         .get(key)
@@ -350,7 +358,7 @@ pub fn tool_detail(name: &str, input: &serde_json::Value, width: usize) -> Vec<S
             let path = str_field(input, "file_path");
             let content = str_field(input, "content");
             let total = content.lines().count();
-            rows.push(format!("{BOLD}{}{RESET}", truncate(&short_path(&path), width)));
+            rows.push(format!("{BOLD}{}{RESET}", crate::links::path(&truncate(&short_path(&path), width), &path)));
             rows.push(format!(
                 "{DIM}{total} line{} · {} bytes{RESET}",
                 if total == 1 { "" } else { "s" },
@@ -366,7 +374,7 @@ pub fn tool_detail(name: &str, input: &serde_json::Value, width: usize) -> Vec<S
         }
         "Edit" | "file_edit" => {
             let path = str_field(input, "file_path");
-            rows.push(format!("{BOLD}{}{RESET}", truncate(&short_path(&path), width)));
+            rows.push(format!("{BOLD}{}{RESET}", crate::links::path(&truncate(&short_path(&path), width), &path)));
             rows.push(String::new());
             let old = str_field(input, "old_string");
             let new = str_field(input, "new_string");
@@ -400,7 +408,7 @@ pub fn tool_detail(name: &str, input: &serde_json::Value, width: usize) -> Vec<S
         }
         "Read" | "file_read" => {
             let path = str_field(input, "file_path");
-            rows.push(format!("{BOLD}{}{RESET}", truncate(&short_path(&path), width)));
+            rows.push(format!("{BOLD}{}{RESET}", crate::links::path(&truncate(&short_path(&path), width), &path)));
             let offset = input.get("offset").and_then(|v| v.as_u64());
             let limit = input.get("limit").and_then(|v| v.as_u64());
             if offset.is_some() || limit.is_some() {

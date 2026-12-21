@@ -7,6 +7,7 @@ mod background;
 mod keys;
 mod latex;
 mod latex_layout;
+mod links;
 mod markdown;
 mod output_view;
 mod prompts;
@@ -19,6 +20,7 @@ mod skills;
 mod sessions;
 mod memory;
 mod ui;
+mod view;
 mod web_search;
 
 use clap::Parser;
@@ -95,6 +97,22 @@ pub struct Cli {
     /// Discover reasoning levels from local chat templates (all models, or MODEL), print a table and exit
     #[arg(long, value_name = "MODEL", num_args = 0..=1, default_missing_value = "")]
     pub discover_reasoning: Option<String>,
+
+    /// Register clickable file links for this user (Konsole or iTerm2) and exit
+    #[arg(long)]
+    pub setup_links: bool,
+
+    /// Open a file, directory or mycli:// link with the programs from [open], and exit
+    #[arg(long, value_name = "TARGET")]
+    pub open: Option<String>,
+
+    /// Read a markdown file, rendered, and exit
+    #[arg(long, value_name = "FILE")]
+    pub view: Option<std::path::PathBuf>,
+
+    /// Used by --open inside the terminal tab it creates
+    #[arg(long, hide = true, value_name = "TARGET", num_args = 0..=1, default_missing_value = "")]
+    pub open_here: Option<String>,
 }
 
 #[tokio::main]
@@ -118,6 +136,17 @@ async fn main() -> anyhow::Result<()> {
         println!("{}", toml::to_string_pretty(&cfg.redacted())?);
         return Ok(());
     }
+
+    if cli.setup_links { return links::setup(); }
+    if let Some(target) = &cli.open { return links::open(target, &cfg.open); }
+    if let Some(target) = &cli.open_here { return links::open_here(target, &cfg.open); }
+    if let Some(file) = &cli.view {
+        // `parent()` of a bare file name is empty, so make it absolute first.
+        let file = std::path::absolute(file)?;
+        links::init(&cfg.open, file.parent().unwrap_or(&file));
+        return view::show(&file);
+    }
+    links::init(&cfg.open, &cfg.working_dir);
 
     reasoning_cache::init();
     if let Some(model) = cli.discover_reasoning.clone() {

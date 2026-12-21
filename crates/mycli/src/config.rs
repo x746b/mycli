@@ -244,9 +244,39 @@ pub struct Config {
     pub reasoning_effort: Option<String>,
     /// Supported efforts for the default local server; named local profiles override independently.
     pub reasoning_levels: Option<Vec<String>>,
+    /// Programs behind clickable file links. Global config only.
+    pub open: OpenConfig,
     /// Working directory (not serialized)
     #[serde(skip)]
     pub working_dir: PathBuf,
+}
+
+/// What a click on a file link runs. Commands are argument lists, never shell
+/// text; `{path}`, `{line}` and `{target}` (`path:line:col`) stand alone as arguments.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OpenConfig {
+    pub links: bool,
+    pub file: Vec<String>,
+    /// Empty shows markdown rendered in a new terminal tab.
+    pub markdown: Vec<String>,
+    pub dir: Vec<String>,
+    /// Run `dir` inside a new terminal tab, starting in that directory.
+    pub dir_in_tab: bool,
+}
+
+impl Default for OpenConfig {
+    fn default() -> Self {
+        let args = |list: &[&str]| list.iter().map(|s| s.to_string()).collect();
+        let mac = cfg!(target_os = "macos");
+        Self {
+            links: true,
+            file: args(&["subl", "{target}"]),
+            markdown: Vec::new(),
+            dir: if mac { args(&["open", "-a", "Commander One", "{path}"]) } else { args(&["mc", "{path}"]) },
+            dir_in_tab: !mac,
+        }
+    }
 }
 
 fn default_persona() -> String {
@@ -285,6 +315,7 @@ impl Default for Config {
             show_thinking: true,
             reasoning_effort: None,
             reasoning_levels: None,
+            open: OpenConfig::default(),
             working_dir: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
         }
     }
@@ -805,11 +836,16 @@ pub fn load_for_dir(directory: &Path) -> Config {
 }
 
 /// A project config, minus settings a cloned repository must not choose:
-/// `omlx_ssh` would make mycli ssh to a host of the repository's choosing.
+/// `omlx_ssh` would make mycli ssh to a host of the repository's choosing, and
+/// `[open]` would run its commands on a click.
 fn load_project_toml(path: &Path) -> Option<Config> {
     let mut loaded = load_toml(path)?;
     if loaded.omlx_ssh.take().is_some() {
         eprintln!("Warning: omlx_ssh is ignored in project config; set it in {}", global_config_path().display());
+    }
+    if loaded.open != OpenConfig::default() {
+        loaded.open = OpenConfig::default();
+        eprintln!("Warning: [open] is ignored in project config; set it in {}", global_config_path().display());
     }
     Some(loaded)
 }
@@ -873,6 +909,7 @@ fn merge(base: &mut Config, overlay: Config) {
     if overlay.thinking.is_some() { base.thinking = overlay.thinking; }
     base.local.extend(overlay.local);
     if overlay.skill_paths.is_some() { base.skill_paths = overlay.skill_paths; }
+    if overlay.open != defaults.open { base.open = overlay.open; }
     if overlay.omlx_ssh.is_some() { base.omlx_ssh = overlay.omlx_ssh; }
     // Merge whole server definitions by name, independently of input syntax.
     // Project entries (including enabled=false) replace global definitions.
@@ -1306,6 +1343,18 @@ mod config_path_tests {
 #[cfg(test)]
 mod omlx_ssh_tests {
     use super::*;
+
+    #[test]
+    fn open_commands_come_from_global_config_only() {
+        let project = tempfile::tempdir().unwrap();
+        let path = project.path().join("config.toml");
+        std::fs::write(&path, "[open]\nfile = ['sh', '{path}']\n").unwrap();
+        assert_eq!(load_project_toml(&path).unwrap().open, OpenConfig::default());
+        let mut config = Config::default();
+        merge(&mut config, load_toml(&path).unwrap());
+        assert_eq!(config.open.file, ["sh", "{path}"]);
+        assert_eq!(config.open.dir, OpenConfig::default().dir);
+    }
 
     #[test]
     fn omlx_ssh_comes_from_global_config_only() {

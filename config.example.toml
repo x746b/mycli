@@ -168,3 +168,11 @@ model = "gpt-5.4"
 # reasoning_levels = []
 # thinking = true
 # web_search = true
+
+# ─── Clickable file links (run `mycli --setup-links` once; global config only) ───
+# [open]
+# links = true
+# file = ["subl", "{target}"]       # {target} = path:line:col, {path}, {line}
+# markdown = []                     # empty: rendered in a new tab
+# dir = ["mc", "{path}"]            # macOS default: ["open", "-a", "Commander One", "{path}"]
+# dir_in_tab = true                 # macOS default: false

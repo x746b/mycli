@@ -224,7 +224,51 @@ mycli -p redteam -t full -m orcarouter_Qwen3.8-27B-Uncensored "cybersec prompt"
 | `-C, --directory` | Working directory |
 | `--show-config` | Print resolved config with API keys and sensitive MCP environment values redacted, then exit |
 | `--discover-reasoning [model]` | Read reasoning levels from local chat templates (all oMLX models, or one), print a table, save `reasoning.toml`, exit |
+| `--setup-links` | Register clickable file links for this user, exit (see [Clickable file links](#clickable-file-links)) |
+| `--open <target>` | Open a file, directory or `mycli://` link with the `[open]` programs, exit |
+| `--view <file>` | Read a markdown file, rendered, in a pager |
 | `--version` | Print version and exit |
+
+### Clickable file links
+
+Run `mycli --setup-links` once, then close all Konsole windows and start it again. Existing paths in answers and tool
+output become links: Ctrl+click in Konsole, Cmd+click in iTerm2. `path:12:5` opens at that line.
+
+tmux drops links by default. Add `set -as terminal-features ',xterm*:hyperlinks'` to
+`~/.tmux.conf`, reload it and reattach.
+
+| Target | Linux (Konsole) | macOS (iTerm2) |
+|---|---|---|
+| File | Sublime Text | Sublime Text |
+| Markdown | rendered in a new tab (`mycli --view`) | same |
+| Directory | `mc` in a new tab | Commander One, or Finder if it is not installed |
+
+Change the programs in the global config. Commands are argument lists, not shell text;
+`{path}`, `{line}` and `{target}` (`path:line:col`) must each be a whole argument.
+
+```toml
+[open]
+links = true                       # false prints plain paths
+file = ["subl", "{target}"]
+markdown = []                      # empty: rendered in a tab; or ["subl", "{target}"]
+dir = ["mc", "{path}"]             # or ["zsh"] for a shell in that directory
+dir_in_tab = true                  # false starts `dir` as a desktop program
+```
+
+For a graphical file manager such as Krusader:
+
+```toml
+[open]
+dir = ["krusader", "--left", "{path}"]
+dir_in_tab = false
+```
+
+On Linux, setup installs a `mycli://` desktop handler and a `mycli-links` Konsole profile,
+and allows `mycli://` links in your default profile, keeping the original as
+`*.before-mycli`. On macOS it installs `~/Applications/MyCLI Links.app`. Links are not
+printed over SSH, when output is redirected, or with `MYCLI_RAW=1`. If mycli cannot add a tab
+to the Konsole window that printed the link, it opens a new window. The handler only opens
+existing files and directories and never runs them; `[open]` in a project config is ignored.
 
 ---
 

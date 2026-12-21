@@ -34,7 +34,7 @@ pub fn record(name: &str, result: &str, metadata: Option<&Value>, is_error: bool
 
 /// Strip escape sequences and replace remaining control bytes; captured output
 /// is data, even if it contains clear-screen or clipboard-control sequences.
-fn safe_text(text: &str) -> String {
+pub fn safe_text(text: &str) -> String {
     crate::ui::strip_ansi(text).chars().map(|c| {
         if c.is_control() && c != '\n' && c != '\t' { '?' } else { c }
     }).collect()

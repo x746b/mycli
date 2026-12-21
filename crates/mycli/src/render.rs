@@ -332,6 +332,10 @@ impl Renderer {
         let summary = ui::tool_summary(name, input, width.saturating_sub(name.len() + 6));
         let mut out = format!("\r\n  {color}{BOLD}{icon} {name}{RESET}");
         if !summary.is_empty() {
+            let summary = match ui::tool_path(name, input) {
+                Some(path) => crate::links::path(&summary, path),
+                None => summary,
+            };
             out.push_str(&format!("  {DIM}{summary}{RESET}"));
         }
         out.push_str("\r\n");
@@ -367,7 +371,7 @@ impl Renderer {
             }
             out.push_str(&format!(
                 "    {body_color}{}{RESET}\r\n",
-                if full_tool_output() { line.to_string() } else { ui::truncate(line, width) }
+                crate::links::linkify(&if full_tool_output() { line.to_string() } else { ui::truncate(line, width) })
             ));
             shown += 1;
         }
@@ -453,7 +457,7 @@ impl Renderer {
             let _ = io::stdout().flush();
             return;
         }
-        let rendered = markdown::render(text, ui::wrap_width());
+        let rendered = crate::links::linkify(&markdown::render(text, ui::wrap_width()));
         if !self.text_block_open {
             if rendered.trim().is_empty() {
                 return;
@@ -550,7 +554,8 @@ pub fn logo() {
 
 /// Print the session context line and key hints, after the agent is built.
 pub fn session_info(config: &crate::config::Config, model_display: &str) {
-    let cwd = ui::short_path(&config.working_dir.display().to_string());
+    let dir = config.working_dir.display().to_string();
+    let cwd = crate::links::path(&ui::short_path(&dir), &dir);
     let mut err = io::stderr();
     let _ = write!(
         err,
