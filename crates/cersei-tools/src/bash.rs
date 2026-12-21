@@ -68,7 +68,7 @@ impl Tool for BashTool {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
         #[cfg(unix)]
-        cmd.process_group(0);
+        detach(&mut cmd);
 
         for (k, v) in &env_vars {
             cmd.env(k, v);
@@ -134,6 +134,18 @@ impl Tool for BashTool {
             )),
         };
         result.with_metadata(metadata)
+    }
+}
+
+/// Start `cmd` in its own session: a process group to kill as a whole, and no
+/// controlling terminal. A program that opened `/dev/tty` from a background
+/// group (nmap's key handling, a password prompt) was stopped by the kernel and
+/// hung until the timeout; now the open fails and it carries on or says so.
+#[cfg(unix)]
+pub fn detach(cmd: &mut tokio::process::Command) {
+    // SAFETY: setsid is async-signal-safe, and nothing else runs in the child.
+    unsafe {
+        cmd.pre_exec(|| nix::unistd::setsid().map(drop).map_err(std::io::Error::from));
     }
 }
 

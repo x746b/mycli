@@ -166,7 +166,7 @@ impl Manager {
         command.envs(env)
             .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
         #[cfg(unix)]
-        command.process_group(0);
+        cersei_tools::bash::detach(&mut command);
         #[cfg(not(unix))]
         return Err("Background commands require Unix process groups".into());
         let mut child = command.spawn().map_err(|e| format!("Failed to start command: {e}"))?;

@@ -162,6 +162,19 @@ web_search=false
         assert (home / 'approved.txt').read_text() == 'OUT\n' and not (home / 'denied.txt').exists()
         print('PASS: leaving the sandbox is always asked, never remembered')
 
+        # Programs that open the terminal must not be stopped by the kernel.
+        for args in ([], ['--no-sandbox']):
+            load([bash('stty sane < /dev/tty; echo finished', timeout=5000)])
+            pid, fd = pty.fork()
+            if pid == 0:
+                os.chdir(project)
+                os.execve(str(BINARY), [str(BINARY), '-y', *args, 'go'], dict(env, TERM='xterm-256color'))
+            seen = b''
+            expect(b'ALL DONE')
+            os.waitpid(pid, 0)
+            assert 'finished' in server.results[0], server.results
+        print('PASS: commands have no terminal to hang on')
+
         # A closed terminal and a killed process leave nothing behind.
         for sig in (signal.SIGHUP, signal.SIGKILL):
             load([bash('sleep 30')])
