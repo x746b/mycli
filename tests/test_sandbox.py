@@ -119,8 +119,8 @@ web_search=false
         results, log = run([bash(f'cat {secret}')], '--no-sandbox')
         assert 'SSH-SECRET' in results[0] and 'sandbox off' in log
         assert 'unsandboxed' not in server.tools['Bash']['parameters']['properties']
-        results, _ = run([bash("tail -n +3 /proc/net/dev | grep -vc lo: || true")], '-p', 'blueteam')
-        assert results[0].strip() == '0', results
+        results, _ = run([bash("tail -n +3 /proc/net/dev | grep -vc lo: || true"), bash('ping -c1 1.1.1.1')], '-p', 'blueteam')
+        assert results[0].strip() == '0' and 'network is off' in results[1], results
         refused = subprocess.run([str(BINARY), '-y', 'go'], cwd=home, env=env, capture_output=True, text=True, timeout=20)
         assert refused.returncode != 0 and '--no-sandbox' in refused.stderr
         print('PASS: --allow, --no-sandbox, blueteam without network, refusal in the home directory')

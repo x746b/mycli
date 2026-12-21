@@ -405,6 +405,10 @@ pub fn extend_schema(schema: &mut Value) {
 /// Explain a failure the sandbox probably caused.
 pub fn hint(output: &str) -> Option<&'static str> {
     const SIGNS: [&str; 5] = ["Operation not permitted", "Read-only file system", "no new privileges", "missing cap_net_raw", "Couldn't open a raw socket"];
+    const OFFLINE: [&str; 6] = ["Could not resolve host", "Network is unreachable", "name resolution", "Name or service not known", "missing cap_net_raw", "Failed to resolve"];
+    if active().is_some_and(|p| !p.network) && OFFLINE.iter().any(|sign| output.contains(sign)) {
+        return Some("\n[The network is off in this sandbox, whatever the error above says. If the command needs it, retry with unsandboxed=true and a reason; the user will be asked.]");
+    }
     (active().is_some() && SIGNS.iter().any(|sign| output.contains(sign))).then_some(
         "\n[This may be the sandbox. If the command needs to run outside it, retry with unsandboxed=true and a reason; the user will be asked.]")
 }
