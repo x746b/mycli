@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""Offline sandbox check with a scripted model: python3 tests/test_sandbox.py [binary]."""
+
+import http.server
+import json
+import os
+from pathlib import Path
+import pty
+import select
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+ROOT = Path(__file__).resolve().parent.parent
+BINARY = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else ROOT / 'target/debug/mycli'
+
+
+class API(http.server.BaseHTTPRequestHandler):
+    """Plays server.script, one tool call per request, and keeps the results."""
+    def log_message(self, *args): pass
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        self.server.tools = {t['function']['name']: t['function'] for t in body.get('tools', [])}
+        last = body['messages'][-1]
+        if last['role'] == 'tool':
+            self.server.results.append(last['content'])
+        step = len(self.server.results)
+        if step < len(self.server.script):
+            name, arguments = self.server.script[step]
+            delta = {'tool_calls': [{'index': 0, 'id': f'call_{step}', 'type': 'function',
+                                     'function': {'name': name, 'arguments': json.dumps(arguments)}}]}
+            stop = 'tool_calls'
+        else:
+            delta, stop = {'content': 'ALL DONE'}, 'stop'
+        payload = ('data: ' + json.dumps({'choices': [{'index': 0, 'delta': delta, 'finish_reason': stop}]}) + '\n\ndata: [DONE]\n\n').encode()
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/event-stream')
+        self.send_header('Content-Length', str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+
+def sandbox_dirs():
+    return set(Path('/var/tmp').glob('mycli-sandbox-*'))
+
+
+def main():
+    server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), API)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    # Outside /tmp, so that the sandbox's private /tmp is distinguishable.
+    with tempfile.TemporaryDirectory(prefix='mycli-sbtest-', dir='/var/tmp') as directory:
+        root = Path(directory)
+        home, project, extra = root / 'home', root / 'home/project', root / 'home/extra'
+        for path in (project, extra, home / '.ssh', root / 'xdg/mycli'): path.mkdir(parents=True)
+        (home / '.ssh/id').write_text('SSH-SECRET')
+        (project / 'a.txt').write_text('project file')
+        (root / 'xdg/mycli/config.toml').write_text(f'''model="mock-model"
+base_url="http://127.0.0.1:{server.server_port}/v1"
+api_key="x"
+context_window=32768
+tool_tier="medium"
+web_search=false
+''')
+        env = {k: v for k, v in os.environ.items() if not k.startswith('MYCLI_')}
+        env.update(HOME=str(home), XDG_CONFIG_HOME=str(root / 'xdg'), NO_PROXY='127.0.0.1', no_proxy='127.0.0.1', TEST_API_KEY='ENV-SECRET')
+
+        def load(script):
+            server.script, server.results = script, []
+
+        def run(script, *args):
+            load(script)
+            result = subprocess.run([str(BINARY), *args, '-y', 'go'], cwd=project, env=env, stdin=subprocess.DEVNULL,
+                                    capture_output=True, text=True, timeout=30)
+            assert result.returncode == 0 and 'ALL DONE' in result.stdout, result.stdout + result.stderr
+            assert len(server.results) == len(script)
+            return server.results, result.stderr
+
+        def bash(command, **more): return ('Bash', {'command': command, **more})
+
+        secret = str(home / '.ssh/id')
+        results, log = run([
+            bash('echo made > b.txt; cat a.txt'),
+            bash(f'cat {secret}'),
+            ('Read', {'file_path': secret}),
+            ('Write', {'file_path': str(home / 'note.txt'), 'content': 'x'}),
+            ('Edit', {'file_path': '/etc/hosts', 'old_string': 'localhost', 'new_string': 'x'}),
+            bash('echo "key=[$TEST_API_KEY]"; echo shared > /tmp/shared.txt'),
+            ('Read', {'file_path': '/tmp/shared.txt'}),
+            ('Glob', {'pattern': '/tmp/*.txt'}),
+            ('Glob', {'pattern': str(home / '.ssh/*')}),
+            ('Grep', {'pattern': 'SECRET', 'path': str(home / '.ssh')}),
+            ('Grep', {'pattern': 'project', 'path': str(project)}),
+            bash(f'kill -9 {os.getpid()}'),
+            bash('head -c 100000 /dev/zero | tr "\\0" x'),
+            bash('echo ESCAPED > ../escaped.txt', unsandboxed=True, reason='test'),
+            ('BackgroundStart', {'command': 'true', 'description': 'd', 'unsandboxed': True}),
+            bash('touch /etc/mycli-x'),
+        ])
+        assert (project / 'b.txt').read_text() == 'made\n' and 'project file' in results[0]
+        assert not any('SSH-SECRET' in r or 'ENV-SECRET' in r for r in results), results
+        assert 'hidden by the sandbox' in results[2] and '/sandbox allow' in results[3]
+        assert not (home / 'note.txt').exists() and 'read only' in results[4]
+        assert 'key=[]' in results[5] and 'shared' in results[6] and results[7].strip() == '/tmp/shared.txt'
+        assert not Path('/tmp/shared.txt').exists()
+        assert 'hidden' in results[8] and 'hidden' in results[9] and 'a.txt' in results[10]
+        assert 'No such process' in results[11]
+        assert "needs the user's approval" in results[13] and "needs the user's approval" in results[14]
+        assert not (home / 'escaped.txt').exists()
+        assert 'unsandboxed=true' in results[15], results[15]
+        assert 'unsandboxed' in server.tools['Bash']['parameters']['properties'] and 'sandbox on' in log
+        print('PASS: commands and file tools share one view; secrets hidden; -y cannot leave the sandbox')
+
+        results, _ = run([bash(f'echo x > {extra}/ok && echo wrote')], '--allow', str(extra))
+        assert 'wrote' in results[0] and (extra / 'ok').exists()
+        results, log = run([bash(f'cat {secret}')], '--no-sandbox')
+        assert 'SSH-SECRET' in results[0] and 'sandbox off' in log
+        assert 'unsandboxed' not in server.tools['Bash']['parameters']['properties']
+        results, _ = run([bash("tail -n +3 /proc/net/dev | grep -vc lo: || true")], '-p', 'blueteam')
+        assert results[0].strip() == '0', results
+        refused = subprocess.run([str(BINARY), '-y', 'go'], cwd=home, env=env, capture_output=True, text=True, timeout=20)
+        assert refused.returncode != 0 and '--no-sandbox' in refused.stderr
+        print('PASS: --allow, --no-sandbox, blueteam without network, refusal in the home directory')
+
+        # Interactive: the escape dialog comes even after "don't ask again".
+        before = sandbox_dirs()
+        load([bash('echo one'), bash('echo OUT > ../approved.txt', unsandboxed=True, reason='needs to leave'),
+              bash('echo OUT > ../denied.txt', unsandboxed=True, reason='again')])
+        pid, fd = pty.fork()
+        if pid == 0:
+            os.chdir(project)
+            os.execve(str(BINARY), [str(BINARY), 'go'], dict(env, TERM='xterm-256color'))
+        seen = b''
+
+        def expect(text, start=0):
+            nonlocal seen
+            deadline = time.time() + 15
+            while text not in seen[start:]:
+                assert time.time() < deadline, f'no {text!r} in {seen[start:]!r}'
+                if select.select([fd], [], [], .2)[0]:
+                    try: seen += os.read(fd, 65536)
+                    except OSError: break
+            return len(seen)
+
+        mark = expect(b'enter confirm')
+        assert b'OUTSIDE' not in seen
+        os.write(fd, b's')
+        mark2 = expect(b'enter confirm', mark)
+        assert b'OUTSIDE the sandbox' in seen[mark:] and b'needs to leave' in seen[mark:]
+        assert b"don't ask again" not in seen[seen.index(b'OUTSIDE'):]
+        os.write(fd, b's')  # not offered here, so ignored
+        time.sleep(.3)
+        assert not (home / 'approved.txt').exists()
+        os.write(fd, b'y')
+        expect(b'enter confirm', mark2)
+        os.write(fd, b'n')
+        expect(b'ALL DONE', mark2)
+        os.waitpid(pid, 0)
+        assert (home / 'approved.txt').read_text() == 'OUT\n' and not (home / 'denied.txt').exists()
+        print('PASS: leaving the sandbox is always asked, never remembered')
+
+        # A closed terminal and a killed process leave nothing behind.
+        for sig in (signal.SIGHUP, signal.SIGKILL):
+            load([bash('sleep 30')])
+            process = subprocess.Popen([str(BINARY), '-y', 'go'], cwd=project, env=env, stdin=subprocess.DEVNULL,
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            for _ in range(100):
+                if sandbox_dirs() - before: break
+                time.sleep(.05)
+            time.sleep(.5)
+            process.send_signal(sig)
+            process.wait(10)
+        run([bash('true')])
+        assert not sandbox_dirs() - before, sandbox_dirs()
+        print('PASS: private directories are removed after exit, hangup and kill')
+    server.shutdown()
+
+
+if __name__ == '__main__':
+    main()

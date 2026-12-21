@@ -345,7 +345,15 @@ pub fn tool_detail(name: &str, input: &serde_json::Value, width: usize) -> Vec<S
 
     match name {
         "Bash" | "bash" | "PowerShell" | "BackgroundStart" => {
-            let cmd = str_field(input, "command");
+            let cmd = crate::output_view::safe_text(&str_field(input, "command"));
+            if cersei_tools::sandbox::wants_escape(input) {
+                rows.push(format!("{RED}{BOLD}Runs OUTSIDE the sandbox{RESET}"));
+                let reason = crate::output_view::safe_text(&str_field(input, "reason"));
+                for line in wrap(if reason.is_empty() { "No reason given." } else { &reason }, width) {
+                    rows.push(format!("{DIM}{line}{RESET}"));
+                }
+                rows.push(String::new());
+            }
             for line in wrap(&cmd, width) {
                 rows.push(format!("{BOLD}{line}{RESET}"));
             }

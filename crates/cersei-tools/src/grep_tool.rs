@@ -42,22 +42,32 @@ impl Tool for GrepTool {
             .path
             .unwrap_or_else(|| ctx.working_dir.display().to_string());
 
+        if let Err(e) = sandbox::resolve(&search_path, &ctx.working_dir, sandbox::Access::Read) {
+            return ToolResult::error(e);
+        }
+
         // Use ripgrep if available, fall back to grep
         let rg_available = which::which("rg").is_ok();
 
-        let mut cmd = if rg_available {
-            let mut c = tokio::process::Command::new("rg");
-            c.args(["--no-heading", "-n", &input.pattern, &search_path]);
+        let (program, args) = if rg_available {
+            let mut args = vec!["--no-heading", "-n", &input.pattern, &search_path];
             if let Some(g) = &input.glob {
-                c.args(["--glob", g]);
+                args.extend(["--glob", g]);
             }
-            c.args(["--max-count", "250"]);
-            c
+            args.extend(["--max-count", "250"]);
+            ("rg", args)
         } else {
-            let mut c = tokio::process::Command::new("grep");
-            c.args(["-rn", &input.pattern, &search_path]);
-            c.args(["--max-count=250"]);
-            c
+            ("grep", vec!["-rn", &input.pattern, &search_path, "--max-count=250"])
+        };
+        let mut cmd = if sandbox::active().is_some() {
+            match sandbox::command(program, &args, &ctx.working_dir) {
+                Ok(cmd) => cmd,
+                Err(e) => return ToolResult::error(e),
+            }
+        } else {
+            let mut cmd = tokio::process::Command::new(program);
+            cmd.args(args);
+            cmd
         };
 
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());

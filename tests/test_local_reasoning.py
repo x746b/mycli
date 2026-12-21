@@ -94,6 +94,8 @@ reasoning_levels = ["low", "high", "xhigh", "off"]
 reasoning_effort = "low"
 ''')
             env = {key: value for key, value in os.environ.items() if not key.startswith("MYCLI_")}
+            # These sessions run in their own home directory, which the sandbox refuses.
+            with open(config_dir / "config.toml", "a") as file: file.write("\n[sandbox]\nenabled = false\n")
             env.update(HOME=str(home), XDG_CONFIG_HOME=str(root / "xdg"),
                        NO_PROXY="127.0.0.1", no_proxy="127.0.0.1", PYTHONDONTWRITEBYTECODE="1")
 

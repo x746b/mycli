@@ -68,6 +68,7 @@ struct Job {
     session: String,
     description: String,
     cwd: PathBuf,
+    escaped: bool,
     timeout: u64,
     created_at: String,
     started_at: Instant,
@@ -131,6 +132,9 @@ struct Start {
     command: String,
     description: String,
     timeout: Option<u64>,
+    /// Run outside the sandbox. Set from the approved request, never parsed here.
+    #[serde(skip)]
+    escape: bool,
 }
 
 impl Manager {
@@ -154,12 +158,12 @@ impl Manager {
             let shell = shell.lock();
             (shell.cwd.clone().unwrap_or_else(|| ctx.working_dir.clone()), shell.env_vars.clone())
         };
-        let archive = || tempfile::Builder::new().prefix("mycli-task-").tempfile_in("/tmp")
+        let archive = || tempfile::Builder::new().prefix("mycli-task-").tempfile_in(cersei_tools::sandbox::archive_dir())
             .map(tempfile::NamedTempFile::into_parts).map_err(|e| e.to_string());
         let (stdout_file, stdout_path) = archive()?;
         let (stderr_file, stderr_path) = archive()?;
-        let mut command = tokio::process::Command::new("sh");
-        command.args(["-c", &input.command]).current_dir(&cwd).envs(env)
+        let mut command = cersei_tools::sandbox::shell(&input.command, &cwd, input.escape)?;
+        command.envs(env)
             .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
         #[cfg(unix)]
         command.process_group(0);
@@ -171,7 +175,7 @@ impl Manager {
         let stderr = child.stderr.take().expect("piped stderr");
         let job = Arc::new(Job {
             id: uuid::Uuid::new_v4().to_string(), session: ctx.session_id.clone(),
-            description: input.description, cwd, timeout, created_at: chrono::Utc::now().to_rfc3339(),
+            description: input.description, cwd, escaped: input.escape, timeout, created_at: chrono::Utc::now().to_rfc3339(),
             started_at: Instant::now(),
             paths: [stdout_path, stderr_path],
             group: group.clone(),
@@ -295,6 +299,7 @@ impl Manager {
             }
             for path in &job.paths { let _ = std::fs::remove_file(path); }
         }
+        cersei_tools::sandbox::cleanup();
     }
 }
 
@@ -388,6 +393,7 @@ impl Drop for ForegroundJob {
 async fn execute_bash(manager: &Manager, input: Value, ctx: &ToolContext, handoff: Duration) -> ToolResult {
     #[derive(Deserialize)]
     struct Input { command: String, timeout: Option<u64> }
+    let escape = cersei_tools::sandbox::wants_escape(&input);
     let args: Input = match serde_json::from_value(input.clone()) {
         Ok(args) => args,
         Err(error) => return ToolResult::error(format!("Invalid input: {error}")),
@@ -401,6 +407,7 @@ async fn execute_bash(manager: &Manager, input: Value, ctx: &ToolContext, handof
         command: args.command.clone(),
         description: args.command.trim().chars().take(256).collect(),
         timeout: args.timeout.map(|ms| ms.min(600_000)),
+        escape,
     }, ctx) {
         Ok(job) => job,
         Err(error) => return ToolResult::error(error),
@@ -428,7 +435,7 @@ async fn execute_bash(manager: &Manager, input: Value, ctx: &ToolContext, handof
         if completed {
             if let Some(dir) = args.command.trim().strip_prefix("cd ") {
                 let new_cwd = job.cwd.join(dir.trim());
-                if new_cwd.exists() { session_shell_state(&ctx.session_id).lock().cwd = Some(new_cwd); }
+                if cersei_tools::sandbox::resolve(&new_cwd.to_string_lossy(), &job.cwd, cersei_tools::sandbox::Access::Read).is_ok_and(|p| p.exists()) { session_shell_state(&ctx.session_id).lock().cwd = Some(new_cwd); }
             }
         }
         bash_result(&job)
@@ -458,7 +465,8 @@ fn bash_result(job: &Job) -> ToolResult {
         State::TimedOut => ToolResult::error(format!("Command timed out after {}ms\n{content}", job.timeout)),
         State::Failed => ToolResult::error(match &p.error {
             Some(error) => format!("Failed to execute: {error}\n{content}"),
-            None => format!("Exit code {}\n{content}", p.exit_code.unwrap_or(-1)),
+            None => format!("Exit code {}\n{content}{}", p.exit_code.unwrap_or(-1),
+                if job.escaped { "" } else { cersei_tools::sandbox::hint(&content).unwrap_or("") }),
         }),
         _ => ToolResult::error(format!("Command stopped\n{content}")),
     };
@@ -491,11 +499,15 @@ impl Tool for BackgroundTool {
     fn category(&self) -> ToolCategory { ToolCategory::Shell }
     fn input_schema(&self) -> Value {
         match self.0 {
-            Action::Start => json!({"type":"object", "additionalProperties":false, "properties":{
+            Action::Start => {
+                let mut schema = json!({"type":"object", "additionalProperties":false, "properties":{
                 "command":{"type":"string", "description":"Shell command to run", "minLength":1, "maxLength":65536},
                 "description":{"type":"string", "description":"Short label for the task", "minLength":1, "maxLength":1024},
                 "timeout":{"type":"integer", "description":"Timeout in milliseconds (default 3600000)", "minimum":1, "maximum":MAX_TIMEOUT}
-            }, "required":["command","description"]}),
+            }, "required":["command","description"]});
+                cersei_tools::sandbox::extend_schema(&mut schema);
+                schema
+            }
             Action::List => json!({"type":"object", "properties":{}, "additionalProperties":false}),
             _ => json!({"type":"object", "additionalProperties":false, "properties":{"id":{"type":"string"}}, "required":["id"]}),
         }
@@ -514,7 +526,15 @@ async fn execute(manager: &Manager, action: Action, input: Value, ctx: &ToolCont
     let result: Result<Value, String> = async {
         match action {
             Action::Start => {
-                let start = serde_json::from_value(input).map_err(|e| format!("Invalid input: {e}"))?;
+                let escape = cersei_tools::sandbox::wants_escape(&input);
+                let mut input = input;
+                if let Some(fields) = input.as_object_mut() {
+                    // Read above; Start itself accepts no unknown fields.
+                    fields.remove("unsandboxed");
+                    fields.remove("reason");
+                }
+                let mut start: Start = serde_json::from_value(input).map_err(|e| format!("Invalid input: {e}"))?;
+                start.escape = escape;
                 Ok(manager.start(start, ctx)?.snapshot(false))
             }
             Action::List => {
@@ -556,7 +576,7 @@ mod tests {
             extensions: cersei_tools::Extensions::default() }
     }
     fn start(manager: &Manager, ctx: &ToolContext, command: &str, timeout: u64) -> Arc<Job> {
-        manager.start(Start { command: command.into(), description: "test job".into(), timeout: Some(timeout) }, ctx).unwrap()
+        manager.start(Start { command: command.into(), description: "test job".into(), timeout: Some(timeout), escape: false }, ctx).unwrap()
     }
     async fn finished(job: &Job) {
         tokio::time::timeout(Duration::from_secs(5), job.finished.cancelled()).await.unwrap();
@@ -825,7 +845,7 @@ mod tests {
         let manager = Manager::default();
         let ctx = context();
         for _ in 0..MAX_RUNNING { start(&manager, &ctx, "sleep 30", 60_000); }
-        assert!(manager.start(Start { command: "true".into(), description: "extra".into(), timeout: None }, &ctx).is_err());
+        assert!(manager.start(Start { command: "true".into(), description: "extra".into(), timeout: None, escape: false }, &ctx).is_err());
         manager.shutdown(Some(&ctx.session_id)).await;
         let active = start(&manager, &ctx, "sleep 30", 60_000);
         for _ in 0..MAX_RECORDS + 1 {

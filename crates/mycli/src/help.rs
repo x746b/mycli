@@ -72,6 +72,12 @@ pub const GROUPS: &[Group] = &[
                 usage!("/tools", "Pick a tier"),
                 usage!("/tools <tier>", "simple (Read/Write/Bash), medium (+ Edit/Glob/Grep/tasks), full (+ WebFetch/Skills/MCP)"),
             ], notes: &[] },
+        Command { name: "sandbox", aliases: &[], summary: "What the model's commands can reach",
+            usages: &[
+                usage!("/sandbox", "Show writable, readable and hidden paths"),
+                usage!("/sandbox allow <dir>", "Also let the model write in a directory, for this session"),
+                usage!("/sandbox on|off", "Switch it for this session"),
+            ], notes: &["Commands that need sudo or raw sockets can ask you to run them outside."] },
         Command { name: "tasks", aliases: &[], summary: "Background commands (medium/full tiers)",
             usages: &[
                 usage!("/tasks [list]", "List background commands"),

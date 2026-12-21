@@ -19,6 +19,7 @@ pub mod tool_primitives;
 pub mod plan_mode;
 pub mod powershell;
 pub mod remote_trigger;
+pub mod sandbox;
 pub mod send_message;
 pub mod skill_tool;
 pub mod skills;

@@ -14,6 +14,11 @@ pub struct Skills {
     pub paths: Vec<PathBuf>,
 }
 
+/// Every directory searched for skills with this configuration.
+pub fn search_dirs(config: &Config) -> Vec<PathBuf> {
+    discovery::build_search_dirs(Some(&config.working_dir), &Skills::paths(config))
+}
+
 impl Skills {
     fn paths(config: &Config) -> Vec<PathBuf> {
         config

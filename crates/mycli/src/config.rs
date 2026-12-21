@@ -114,6 +114,9 @@ pub struct McpEntry {
     pub cwd: Option<String>,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// Start this stdio server inside the sandbox.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sandbox: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
@@ -177,6 +180,10 @@ impl McpEntry {
         let mut config = cersei_mcp::McpServerConfig::stdio(&self.name, &self.command, &args);
         config.env = self.env.clone();
         config.cwd = self.cwd.clone();
+        if self.sandbox {
+            (config.command, config.args) = cersei_tools::sandbox::wrap_server(&self.command, &self.args, self.cwd.as_deref())
+                .map(|(command, args)| (Some(command), args))?;
+        }
         Ok(config)
     }
 }
@@ -246,9 +253,40 @@ pub struct Config {
     pub reasoning_levels: Option<Vec<String>>,
     /// Programs behind clickable file links. Global config only.
     pub open: OpenConfig,
+    pub sandbox: SandboxConfig,
     /// Working directory (not serialized)
     #[serde(skip)]
     pub working_dir: PathBuf,
+}
+
+/// What the model's commands and file tools may reach besides the working
+/// directory. See docs/USAGE.md. Global config only.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SandboxConfig {
+    pub enabled: bool,
+    pub write: Vec<String>,
+    pub read: Vec<String>,
+    pub hide: Vec<String>,
+    /// Unset: on, except for the blueteam persona.
+    pub network: Option<bool>,
+    pub personas: BTreeMap<String, SandboxPersona>,
+}
+
+/// Additions for one persona.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SandboxPersona {
+    pub write: Vec<String>,
+    pub read: Vec<String>,
+    pub hide: Vec<String>,
+    pub network: Option<bool>,
+}
+
+impl Default for SandboxConfig {
+    fn default() -> Self {
+        Self { enabled: true, write: vec![], read: vec![], hide: vec![], network: None, personas: BTreeMap::new() }
+    }
 }
 
 /// What a click on a file link runs. Commands are argument lists, never shell
@@ -316,6 +354,7 @@ impl Default for Config {
             reasoning_effort: None,
             reasoning_levels: None,
             open: OpenConfig::default(),
+            sandbox: SandboxConfig::default(),
             working_dir: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
         }
     }
@@ -752,7 +791,7 @@ mod redaction_tests {
                     ("CACHE_DIR".into(), "/tmp/cache".into()),
                 ]),
                 cwd: None,
-                enabled: true,
+                sandbox: false, enabled: true,
                 url: None,
                 http_headers: HashMap::new(), env_http_headers: HashMap::new(), bearer_token_env_var: None,
                 extra: BTreeMap::new(),
@@ -837,11 +876,15 @@ pub fn load_for_dir(directory: &Path) -> Config {
 
 /// A project config, minus settings a cloned repository must not choose:
 /// `omlx_ssh` would make mycli ssh to a host of the repository's choosing, and
-/// `[open]` would run its commands on a click.
+/// `[open]` would run its commands on a click. `[sandbox]` guards against it.
 fn load_project_toml(path: &Path) -> Option<Config> {
     let mut loaded = load_toml(path)?;
     if loaded.omlx_ssh.take().is_some() {
         eprintln!("Warning: omlx_ssh is ignored in project config; set it in {}", global_config_path().display());
+    }
+    if loaded.sandbox != SandboxConfig::default() {
+        loaded.sandbox = SandboxConfig::default();
+        eprintln!("Warning: [sandbox] is ignored in project config; set it in {}", global_config_path().display());
     }
     if loaded.open != OpenConfig::default() {
         loaded.open = OpenConfig::default();
@@ -909,6 +952,7 @@ fn merge(base: &mut Config, overlay: Config) {
     if overlay.thinking.is_some() { base.thinking = overlay.thinking; }
     base.local.extend(overlay.local);
     if overlay.skill_paths.is_some() { base.skill_paths = overlay.skill_paths; }
+    if overlay.sandbox != defaults.sandbox { base.sandbox = overlay.sandbox; }
     if overlay.open != defaults.open { base.open = overlay.open; }
     if overlay.omlx_ssh.is_some() { base.omlx_ssh = overlay.omlx_ssh; }
     // Merge whole server definitions by name, independently of input syntax.
@@ -1348,8 +1392,9 @@ mod omlx_ssh_tests {
     fn open_commands_come_from_global_config_only() {
         let project = tempfile::tempdir().unwrap();
         let path = project.path().join("config.toml");
-        std::fs::write(&path, "[open]\nfile = ['sh', '{path}']\n").unwrap();
+        std::fs::write(&path, "[open]\nfile = ['sh', '{path}']\n[sandbox]\nenabled = false\n").unwrap();
         assert_eq!(load_project_toml(&path).unwrap().open, OpenConfig::default());
+        assert!(load_project_toml(&path).unwrap().sandbox.enabled);
         let mut config = Config::default();
         merge(&mut config, load_toml(&path).unwrap());
         assert_eq!(config.open.file, ["sh", "{path}"]);

@@ -13,6 +13,7 @@ mod output_view;
 mod prompts;
 mod reasoning_cache;
 mod reasoning_discovery;
+mod sandbox;
 mod render;
 mod repl;
 mod status;
@@ -90,6 +91,14 @@ pub struct Cli {
     #[arg(short = 'C', long)]
     pub directory: Option<String>,
 
+    /// Run commands and file tools without the sandbox for this session
+    #[arg(long)]
+    pub no_sandbox: bool,
+
+    /// Let the model also write in DIR for this session (repeatable)
+    #[arg(long, value_name = "DIR")]
+    pub allow: Vec<String>,
+
     /// Show config and exit
     #[arg(long)]
     pub show_config: bool,
@@ -122,13 +131,16 @@ async fn main() -> anyhow::Result<()> {
     #[cfg(unix)]
     {
         let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        // Closing the terminal window sends SIGHUP.
+        let mut hangup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
         tokio::spawn(async move {
-            terminate.recv().await;
+            let code = tokio::select! { _ = terminate.recv() => 143, _ = hangup.recv() => 129 };
             background::MANAGER.emergency_shutdown();
-            std::process::exit(143);
+            std::process::exit(code);
         });
     }
 
+    sandbox::from_cli(cli.no_sandbox, &cli.allow)?;
     let mut cfg = config::load();
     config::apply_cli_overrides(&cli, &mut cfg)?;
 

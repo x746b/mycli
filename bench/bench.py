@@ -231,6 +231,9 @@ def benchmark_command(binary: str, model: str, test: dict, work: Path,
     if max_turns is not None:
         command.extend(["--max-turns", str(max_turns)])
     command.extend(["-C", str(work)])
+    # Scores must stay comparable with runs from before the sandbox existed,
+    # and live targets need raw sockets.
+    command.append("--no-sandbox")
     if auto_approve:
         command.append("-y")
     command.append(str(test.get("prompt", "")))

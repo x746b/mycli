@@ -87,8 +87,12 @@ struct AutoApprove;
 
 #[async_trait::async_trait]
 impl PermissionPolicy for AutoApprove {
-    async fn check(&self, _request: &PermissionRequest) -> PermissionDecision {
+    async fn check(&self, request: &PermissionRequest) -> PermissionDecision {
         PERMISSION_SEQ.fetch_add(1, Ordering::SeqCst);
+        if cersei_tools::sandbox::wants_escape(&request.tool_input) {
+            return PermissionDecision::Deny(
+                "Running outside the sandbox needs the user's approval, which -y does not give. Work inside the sandbox, or tell the user which command to run.".into());
+        }
         PermissionDecision::Allow
     }
 }
@@ -131,17 +135,19 @@ impl InteractivePermissions {
             _ => {}
         }
 
-        if self.session_allowed.lock().contains(&request.tool_name) {
+        // Always asked: "don't ask again" covers sandboxed commands only.
+        let escape = cersei_tools::sandbox::wants_escape(&request.tool_input);
+        if !escape && self.session_allowed.lock().contains(&request.tool_name) {
             return PermissionDecision::Allow;
         }
 
         self.await_renderer();
         PERMISSION_ACTIVE.store(true, Ordering::SeqCst);
-        let decision = permission_prompt(request);
+        let decision = permission_prompt(request, !escape);
         PERMISSION_ACTIVE.store(false, Ordering::SeqCst);
         match decision {
             'y' => PermissionDecision::AllowOnce,
-            's' => {
+            's' if !escape => {
                 self.session_allowed
                     .lock()
                     .insert(request.tool_name.clone());
@@ -191,7 +197,7 @@ fn draw_permission_panel(req: &PermissionRequest) {
 }
 
 /// Interactive permission prompt with ←→ / Tab selection.
-fn permission_prompt(req: &PermissionRequest) -> char {
+fn permission_prompt(req: &PermissionRequest, offer_session: bool) -> char {
     use crossterm::event::{self, Event, KeyCode, KeyEvent};
     use crossterm::{cursor, execute, terminal};
 
@@ -203,6 +209,8 @@ fn permission_prompt(req: &PermissionRequest) -> char {
         ('s', "Yes, don't ask again"),
         ('n', "No"),
     ];
+    let options: Vec<(char, &str)> = options.iter().copied().filter(|(key, _)| offer_session || *key != 's').collect();
+    let options = options.as_slice();
     let mut sel: usize = 0;
 
     // Flush any pending output before showing the prompt
@@ -215,7 +223,7 @@ fn permission_prompt(req: &PermissionRequest) -> char {
 
     if !keys::stdin_is_tty() {
         keys::unpark();
-        eprint!("  [Y]es [N]o [S]ession-allow: ");
+        eprint!("  [Y]es [N]o{}: ", if offer_session { " [S]ession-allow" } else { "" });
         let _ = io::stderr().flush();
         let mut input = String::new();
         let _ = io::stdin().read_line(&mut input);
@@ -242,7 +250,7 @@ fn permission_prompt(req: &PermissionRequest) -> char {
                 KeyCode::Enter => break options[sel].0,
                 KeyCode::Char('y') | KeyCode::Char('Y') => break 'y',
                 KeyCode::Char('n') | KeyCode::Char('N') => break 'n',
-                KeyCode::Char('s') | KeyCode::Char('S') => break 's',
+                KeyCode::Char('s') | KeyCode::Char('S') if offer_session => break 's',
                 KeyCode::Esc => break 'n',
                 _ => {}
             }
@@ -306,6 +314,7 @@ impl MyHelper {
                 "/grade",
                 "/tools",
                 "/tasks",
+                "/sandbox",
                 "/mcp",
                 "/usage",
                 "/persona",
@@ -834,6 +843,8 @@ async fn build_agent(config: &mut Config, prompts: &crate::prompts::Prompts, ski
         None
     };
 
+    // Before tools and MCP servers exist: both are set up under the policy.
+    crate::sandbox::apply(config)?;
     let system_prompt = build_system_prompt(config, prompts, &resolved_model, context_window.unwrap_or_else(|| cersei_agent::compact::context_window_for_model(&resolved_model)));
     let tier = config::resolve_tool_tier(config);
     let mut tools = build_tools(tier, &config.working_dir, skills);
@@ -1658,6 +1669,13 @@ fn handle_command(cmd: &str, args: &str, config: &Config, current_model: &str, p
                 }
             }
         }
+        "sandbox" => {
+            match crate::sandbox::slash(args.trim(), config) {
+                Ok(output) => { eprint!("{output}"); status::draw(); }
+                Err(error) => eprintln!("  {RED}{error}{RESET}"),
+            }
+            CommandResult::Continue
+        }
         "thinking" | "think" => CommandResult::Thinking(args.trim().to_lowercase()),
         "reasoning" | "effort" => CommandResult::Reasoning(args.trim().to_lowercase()),
         "clear" | "cls" => {
@@ -2022,6 +2040,7 @@ pub async fn run(cli: Cli, config: Config) -> anyhow::Result<()> {
     session.sync(&agent, &config, &current_model)?;
     eprintln!("  Session: {} ({})", session.snapshot().metadata.name, session.snapshot().metadata.id);
     render::session_info(&config, &current_model);
+    eprintln!("{}", crate::sandbox::summary());
 
     // Single-shot mode
     if let Some(prompt) = &cli.prompt {

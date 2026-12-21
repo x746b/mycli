@@ -76,6 +76,8 @@ reasoning_effort="spoon"
 thinking=false
 ''')
             env = {k: v for k, v in os.environ.items() if not k.startswith('MYCLI_')}
+            # These sessions run in their own home directory, which the sandbox refuses.
+            with open(config / "config.toml", "a") as file: file.write("\n[sandbox]\nenabled = false\n")
             env.update(HOME=str(home), XDG_CONFIG_HOME=str(root / 'xdg'), NO_PROXY='127.0.0.1', no_proxy='127.0.0.1')
             first = 'ORIGINAL-REQUIREMENTS DECISION-X ' + 'evidence ' * 150
 

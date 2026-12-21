@@ -41,13 +41,18 @@ impl Tool for GlobTool {
             .map(PathBuf::from)
             .unwrap_or_else(|| ctx.working_dir.clone());
 
-        let full_pattern = base_dir.join(&input.pattern).display().to_string();
+        let full_pattern = match sandboxed_pattern(&base_dir, &input.pattern, &ctx.working_dir) {
+            Ok(pattern) => pattern,
+            Err(e) => return ToolResult::error(e),
+        };
 
         match glob::glob(&full_pattern) {
             Ok(entries) => {
                 let mut matches: Vec<String> = entries
                     .filter_map(|e| e.ok())
-                    .map(|p| p.display().to_string())
+                    // Links and `..` in the pattern can lead anywhere.
+                    .filter(|p| sandbox::active().is_none() || sandbox::resolve(&p.to_string_lossy(), &ctx.working_dir, sandbox::Access::Read).is_ok())
+                    .map(|p| sandbox::display_path(&p).display().to_string())
                     .collect();
                 matches.sort();
 
@@ -60,4 +65,19 @@ impl Tool for GlobTool {
             Err(e) => ToolResult::error(format!("Invalid glob pattern: {}", e)),
         }
     }
+}
+
+/// The pattern on the host. The part before the first wildcard names a real
+/// directory, which the sandbox may refuse or keep elsewhere.
+fn sandboxed_pattern(base: &std::path::Path, pattern: &str, cwd: &std::path::Path) -> std::result::Result<String, String> {
+    let full = base.join(pattern);
+    if sandbox::active().is_none() { return Ok(full.display().to_string()); }
+    let is_wild = |part: &std::path::Component| part.as_os_str().to_string_lossy().contains(['*', '?', '[']);
+    let parts: Vec<_> = full.components().collect();
+    let split = parts.iter().position(is_wild).unwrap_or(parts.len());
+    let prefix: PathBuf = parts[..split].iter().collect();
+    let prefix = sandbox::resolve(&prefix.to_string_lossy(), cwd, sandbox::Access::Read)?;
+    let rest: PathBuf = parts[split..].iter().collect();
+    let prefix = glob::Pattern::escape(&prefix.to_string_lossy());
+    Ok(if split == parts.len() { prefix } else { format!("{prefix}/{}", rest.display()) })
 }

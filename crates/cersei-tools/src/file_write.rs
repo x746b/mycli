@@ -23,7 +23,7 @@ impl Tool for FileWriteTool {
         })
     }
 
-    async fn execute(&self, input: Value, _ctx: &ToolContext) -> ToolResult {
+    async fn execute(&self, input: Value, ctx: &ToolContext) -> ToolResult {
         #[derive(Deserialize)]
         struct Input {
             file_path: String,
@@ -35,7 +35,11 @@ impl Tool for FileWriteTool {
             Err(e) => return ToolResult::error(format!("Invalid input: {}", e)),
         };
 
-        let path = std::path::Path::new(&input.file_path);
+        let path = match sandbox::resolve(&input.file_path, &ctx.working_dir, sandbox::Access::Write) {
+            Ok(path) => path,
+            Err(e) => return ToolResult::error(e),
+        };
+        let path = path.as_path();
         if let Some(parent) = path.parent() {
             if let Err(e) = tokio::fs::create_dir_all(parent).await {
                 return ToolResult::error(format!("Failed to create directories: {}", e));

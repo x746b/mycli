@@ -18,7 +18,7 @@ impl Tool for BashTool {
     fn category(&self) -> ToolCategory { ToolCategory::Shell }
 
     fn input_schema(&self) -> Value {
-        serde_json::json!({
+        let mut schema = serde_json::json!({
             "type": "object",
             "properties": {
                 "command": {
@@ -31,7 +31,9 @@ impl Tool for BashTool {
                 }
             },
             "required": ["command"]
-        })
+        });
+        sandbox::extend_schema(&mut schema);
+        schema
     }
 
     async fn execute(&self, input: Value, ctx: &ToolContext) -> ToolResult {
@@ -41,6 +43,7 @@ impl Tool for BashTool {
             timeout: Option<u64>,
         }
 
+        let escape = sandbox::wants_escape(&input);
         let input: Input = match serde_json::from_value(input) {
             Ok(i) => i,
             Err(e) => return ToolResult::error(format!("Invalid input: {}", e)),
@@ -57,10 +60,10 @@ impl Tool for BashTool {
 
         let timeout_ms = input.timeout.unwrap_or(120_000).min(600_000);
 
-        let mut cmd = tokio::process::Command::new("sh");
-        cmd.args(["-c", &input.command])
-            .current_dir(&cwd)
-            .stdin(Stdio::null())
+        let mut cmd = match sandbox::shell(&input.command, &cwd, escape) {
+            Ok(cmd) => cmd, Err(e) => return ToolResult::error(e),
+        };
+        cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
@@ -103,7 +106,7 @@ impl Tool for BashTool {
                     } else {
                         cwd.join(dir)
                     };
-                    if new_cwd.exists() {
+                    if sandbox::resolve(&new_cwd.to_string_lossy(), &cwd, sandbox::Access::Read).is_ok_and(|p| p.exists()) {
                         shell_state.lock().cwd = Some(new_cwd);
                     }
                 }
@@ -117,9 +120,10 @@ impl Tool for BashTool {
                 } else {
                     let code = status.code().unwrap_or(-1);
                     ToolResult::error(format!(
-                        "Exit code {}\n{}",
+                        "Exit code {}\n{}{}",
                         code,
-                        content
+                        content,
+                        if escape { "" } else { sandbox::hint(&content).unwrap_or("") }
                     ))
                 }
             }

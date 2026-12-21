@@ -34,7 +34,7 @@ pub struct Capture {
 }
 impl Capture {
     pub fn new() -> std::io::Result<Self> {
-        let temp = tempfile::Builder::new().prefix("mycli-output-").tempfile_in("/tmp")?;
+        let temp = tempfile::Builder::new().prefix("mycli-output-").tempfile_in(crate::sandbox::archive_dir())?;
         let (file, path) = temp.into_parts();
         let name = path.to_path_buf();
         let mut archives = ARCHIVES.lock();
@@ -110,5 +110,5 @@ mod tests {
 /// Scope guard for a CLI lifetime. Static storage itself is not dropped at exit.
 pub struct ArchiveCleanup;
 impl Drop for ArchiveCleanup {
-    fn drop(&mut self) { ARCHIVES.lock().clear(); }
+    fn drop(&mut self) { ARCHIVES.lock().clear(); crate::sandbox::cleanup(); }
 }

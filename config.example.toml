@@ -176,3 +176,14 @@ model = "gpt-5.4"
 # markdown = []                     # empty: rendered in a new tab
 # dir = ["mc", "{path}"]            # macOS default: ["open", "-a", "Commander One", "{path}"]
 # dir_in_tab = true                 # macOS default: false
+
+# ─── Sandbox (on by default; global config only; see docs/USAGE.md) ──────────
+# [sandbox]
+# enabled = true
+# write = ["~/htb"]                 # besides the working directory
+# read = ["~/wordlists"]
+# hide = ["/opt/tool/config.toml"]
+# network = true                    # unset: on, except for blueteam
+#
+# [sandbox.personas.redteam]
+# write = ["~/loot"]

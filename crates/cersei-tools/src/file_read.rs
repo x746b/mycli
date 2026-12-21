@@ -24,7 +24,7 @@ impl Tool for FileReadTool {
         })
     }
 
-    async fn execute(&self, input: Value, _ctx: &ToolContext) -> ToolResult {
+    async fn execute(&self, input: Value, ctx: &ToolContext) -> ToolResult {
         #[derive(Deserialize)]
         struct Input {
             file_path: String,
@@ -37,7 +37,11 @@ impl Tool for FileReadTool {
             Err(e) => return ToolResult::error(format!("Invalid input: {}", e)),
         };
 
-        let path = std::path::Path::new(&input.file_path);
+        let path = match sandbox::resolve(&input.file_path, &ctx.working_dir, sandbox::Access::Read) {
+            Ok(path) => path,
+            Err(e) => return ToolResult::error(e),
+        };
+        let path = path.as_path();
         if !path.exists() {
             return ToolResult::error(format!("File not found: {}", input.file_path));
         }

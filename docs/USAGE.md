@@ -224,10 +224,49 @@ mycli -p redteam -t full -m orcarouter_Qwen3.8-27B-Uncensored "cybersec prompt"
 | `-C, --directory` | Working directory |
 | `--show-config` | Print resolved config with API keys and sensitive MCP environment values redacted, then exit |
 | `--discover-reasoning [model]` | Read reasoning levels from local chat templates (all oMLX models, or one), print a table, save `reasoning.toml`, exit |
+| `--no-sandbox` | Run commands and file tools without the [sandbox](#sandbox) for this session |
+| `--allow <dir>` | Let the model also write in a directory for this session (repeatable) |
 | `--setup-links` | Register clickable file links for this user, exit (see [Clickable file links](#clickable-file-links)) |
 | `--open <target>` | Open a file, directory or `mycli://` link with the `[open]` programs, exit |
 | `--view <file>` | Read a markdown file, rendered, in a pager |
 | `--version` | Print version and exit |
+
+### Sandbox
+
+The model's commands and file tools are limited to the project, by default and for every
+persona. This contains mistakes; it is not a jail for hostile code.
+
+| Area | Access |
+|---|---|
+| Working directory, allowed directories, global memory | read and write |
+| `.git/hooks`, `.git/config`, `.config/mycli` inside them | read only |
+| `/tmp` and new files in home | private, removed when mycli exits |
+| System files, `/opt`, installed tools in home (`PATH`, uv, cargo, go), skills | read only |
+| Rest of home, `/opt/*/.env`, environment variables that look like secrets, other processes | hidden |
+
+The network is on, except for the `blueteam` persona. `/sandbox` shows the exact paths,
+`/sandbox allow <dir>` adds one, and `/sandbox off` or `--no-sandbox` turns it off for the
+session. mycli does not start in a directory that contains your home.
+
+Commands that need sudo, raw sockets (`nmap -sS`) or your credentials (`git push`) can ask to
+run outside. You see the command and the reason every time; "don't ask again" does not cover
+them, and with `-y` they are refused.
+
+```toml
+[sandbox]                          # global config only
+enabled = true
+write = ["~/htb"]
+read = ["~/wordlists"]
+hide = ["/opt/cc-proxy-router/config.toml"]
+# network = true                   # unset: on, except for blueteam
+
+[sandbox.personas.redteam]         # added to the lists above; ~/.nxc and ~/.msf4 are built in
+write = ["~/loot"]
+```
+
+Linux needs bubblewrap (`sudo apt install bubblewrap`). If the sandbox cannot start, commands
+are refused rather than run without it. MCP servers and hooks run outside; `sandbox = true` in
+a server's table puts it inside. Benchmarks run with `--no-sandbox`.
 
 ### Clickable file links
 
@@ -290,6 +329,7 @@ existing files and directories and never runs them; `[open]` in a project config
 | `/tasks [list]` | List background commands (medium/full) |
 | `/tasks output <id>` | Read current background output and exit status |
 | `/tasks stop <id>` / `/tasks stop all` | Stop one or all background commands |
+| `/sandbox` | Show what the model can reach; `on`, `off` and `allow <dir>` change it for this session |
 | `/persona [name]` | Pick or switch to any configured persona |
 | `/skill [name args]` | Pick or run a skill; `list`, `paths`, and `reload` inspect/manage the catalog |
 | `/prompts path` | Show active prompt source and preferred file |

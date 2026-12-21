@@ -32,7 +32,7 @@ impl Tool for FileEditTool {
         })
     }
 
-    async fn execute(&self, input: Value, _ctx: &ToolContext) -> ToolResult {
+    async fn execute(&self, input: Value, ctx: &ToolContext) -> ToolResult {
         #[derive(Deserialize)]
         struct Input {
             file_path: String,
@@ -52,7 +52,11 @@ impl Tool for FileEditTool {
             Err(e) => return ToolResult::error(format!("Invalid input: {}", e)),
         };
 
-        let path = std::path::Path::new(&input.file_path);
+        let path = match sandbox::resolve(&input.file_path, &ctx.working_dir, sandbox::Access::Write) {
+            Ok(path) => path,
+            Err(e) => return ToolResult::error(e),
+        };
+        let path = path.as_path();
         let content = match tokio::fs::read_to_string(path).await {
             Ok(c) => c,
             Err(e) => return ToolResult::error(format!("Failed to read file: {}", e)),
