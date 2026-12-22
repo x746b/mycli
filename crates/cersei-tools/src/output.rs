@@ -110,5 +110,13 @@ mod tests {
 /// Scope guard for a CLI lifetime. Static storage itself is not dropped at exit.
 pub struct ArchiveCleanup;
 impl Drop for ArchiveCleanup {
-    fn drop(&mut self) { ARCHIVES.lock().clear(); crate::sandbox::cleanup(); }
+    fn drop(&mut self) { cleanup(); }
+}
+
+/// Remove all captured output. Also for exits that run no destructors.
+pub fn cleanup() {
+    // Not blocking: a signal handler may interrupt a capture. The directory
+    // goes with everything in it either way.
+    if let Some(mut archives) = ARCHIVES.try_lock() { archives.clear(); }
+    crate::sandbox::cleanup();
 }

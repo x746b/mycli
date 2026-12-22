@@ -220,6 +220,25 @@ web_search=false
         run([bash('true')])
         assert not sandbox_dirs() - before, sandbox_dirs()
         print('PASS: private directories are removed after exit, hangup and kill')
+
+        # The same without a sandbox, where captured output is under /tmp.
+        def outputs(): return {p for p in Path('/tmp').glob('mycli-output-*-*') if p.is_dir()}
+        before = outputs()
+        for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT, signal.SIGKILL, None):
+            load([bash('echo captured; ' + ('sleep 30' if sig else 'true'))])
+            process = subprocess.Popen([str(BINARY), '-y', '--no-sandbox', 'go'], cwd=project, env=env, stdin=subprocess.DEVNULL,
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if sig:
+                for _ in range(100):
+                    if outputs() - before: break
+                    time.sleep(.05)
+                assert outputs() - before, f'no output directory before {sig}'
+                time.sleep(.3)
+                process.send_signal(sig)
+            process.wait(15)
+            left = outputs() - before
+            assert bool(left) == (sig == signal.SIGKILL), f'{sig}: {left}'
+        print('PASS: captured output is removed after every kind of exit, after a kill by the next run')
     server.shutdown()
 
 

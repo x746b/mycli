@@ -2027,6 +2027,7 @@ pub async fn run(cli: Cli, config: Config) -> anyhow::Result<()> {
         _ => {}
     }
     crate::memory::initialize()?;
+    cersei_tools::sandbox::remove_leftovers();
     config.persona = prompts.resolve_persona(&config.persona).to_owned();
     render::set_thinking_visible(config.show_thinking);
     if cli.prompt.is_none() { crate::transcript::start(); }

@@ -69,7 +69,46 @@ pub fn activate(limits: Limits) -> Result<Arc<Policy>, String> {
 
 /// Where captured output goes: readable, but not writable, by the model.
 pub fn archive_dir() -> PathBuf {
-    active().map_or_else(|| "/tmp".into(), |p| p.session.path().join("out"))
+    active().map_or_else(unsandboxed_dir, |p| p.session.path().join("out"))
+}
+
+/// The same without a sandbox: one directory per process, so that a later run
+/// can tell whether it is still needed.
+static UNSANDBOXED: parking_lot::Mutex<Option<tempfile::TempDir>> = parking_lot::Mutex::new(None);
+const UNSANDBOXED_PREFIX: &str = "mycli-output-";
+
+fn unsandboxed_dir() -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let mut dir = UNSANDBOXED.lock();
+    if dir.is_none() {
+        remove_stale_in(Path::new("/tmp"), UNSANDBOXED_PREFIX);
+        *dir = tempfile::Builder::new().prefix(&format!("{UNSANDBOXED_PREFIX}{}-", std::process::id()))
+            .permissions(std::fs::Permissions::from_mode(0o700)).tempdir_in("/tmp").ok();
+    }
+    dir.as_ref().map_or_else(|| "/tmp".into(), |dir| dir.path().to_path_buf())
+}
+
+/// At start: remove what earlier processes could not, because they crashed or
+/// were killed.
+pub fn remove_leftovers() {
+    remove_stale();
+    remove_stale_in(Path::new("/tmp"), UNSANDBOXED_PREFIX);
+    remove_old_files(Path::new("/tmp"), std::time::Duration::from_secs(24 * 3600));
+}
+
+/// Versions before 3.1 put single files into /tmp, without a process id. One
+/// that has not changed for a day belongs to no session anyone still uses.
+fn remove_old_files(dir: &Path, age: std::time::Duration) {
+    use std::os::unix::fs::MetadataExt;
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let random = name.to_str().and_then(|n| n.strip_prefix("mycli-output-").or_else(|| n.strip_prefix("mycli-task-")));
+        if !random.is_some_and(|r| r.len() == 6 && r.bytes().all(|b| b.is_ascii_alphanumeric())) { continue; }
+        // Does not follow links.
+        let old = entry.metadata().is_ok_and(|m| m.is_file() && m.uid() == nix::unistd::getuid().as_raw()
+            && m.modified().ok().and_then(|at| at.elapsed().ok()).is_some_and(|since| since > age));
+        if old { let _ = std::fs::remove_file(entry.path()); }
+    }
 }
 
 fn new_session() -> Result<tempfile::TempDir, String> {
@@ -91,11 +130,13 @@ fn new_session() -> Result<tempfile::TempDir, String> {
 const SESSION_PREFIX: &str = "mycli-sandbox-";
 
 /// Remove directories of this user's mycli processes that were killed.
-fn remove_stale() {
+fn remove_stale() { remove_stale_in(Path::new("/var/tmp"), SESSION_PREFIX); }
+
+fn remove_stale_in(dir: &Path, prefix: &str) {
     use std::os::unix::fs::MetadataExt;
-    for entry in std::fs::read_dir("/var/tmp").into_iter().flatten().flatten() {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = entry.file_name();
-        let pid = name.to_str().and_then(|n| n.strip_prefix(SESSION_PREFIX)).and_then(|n| n.split('-').next())
+        let pid = name.to_str().and_then(|n| n.strip_prefix(prefix)).and_then(|n| n.split_once('-')).map(|(pid, _)| pid)
             .and_then(|pid| pid.parse::<i32>().ok()).filter(|pid| *pid > 0);
         let Some(pid) = pid else { continue };
         let ours = entry.metadata().is_ok_and(|m| m.is_dir() && m.uid() == nix::unistd::getuid().as_raw());
@@ -367,6 +408,7 @@ pub fn cleanup() {
     if let Some(policy) = ACTIVE.write().take() {
         let _ = std::fs::remove_dir_all(policy.session.path());
     }
+    if let Some(dir) = UNSANDBOXED.lock().take() { let _ = dir.close(); }
 }
 
 /// The path a file tool should use on the host.
@@ -424,6 +466,25 @@ pub(crate) mod tests {
 
     // Policies are tested directly: the active one is global to the process,
     // and other tests in this crate rely on there being none.
+    #[test]
+    fn leftovers_go_and_everything_else_stays() {
+        let root = tempfile::tempdir().unwrap();
+        let path = |name: &str| root.path().join(name);
+        let gone = (1..).map(|n| 4_000_000 + n).find(|pid| nix::sys::signal::kill(nix::unistd::Pid::from_raw(*pid), None).is_err()).unwrap();
+        let (dead, alive) = (format!("mycli-output-{gone}-abc"), format!("mycli-output-{}-abc", std::process::id()));
+        for name in [&dead, &alive] { std::fs::create_dir(path(name)).unwrap(); std::fs::write(path(name).join("x"), "x").unwrap(); }
+        for name in ["mycli-output-aB3dE9", "mycli-task-aB3dE9", "mycli-output-notes.txt", "other-aB3dE9"] { std::fs::write(path(name), "x").unwrap(); }
+        std::os::unix::fs::symlink(path("other-aB3dE9"), path("mycli-output-LinkLn")).unwrap();
+        remove_stale_in(root.path(), UNSANDBOXED_PREFIX);
+        assert!(!path(&dead).exists() && path(&alive).exists() && path("mycli-output-aB3dE9").exists());
+        remove_old_files(root.path(), std::time::Duration::from_secs(3600));
+        assert!(path("mycli-output-aB3dE9").exists(), "too new");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        remove_old_files(root.path(), std::time::Duration::ZERO);
+        assert!(!path("mycli-output-aB3dE9").exists() && !path("mycli-task-aB3dE9").exists());
+        assert!(path("mycli-output-notes.txt").exists() && path("other-aB3dE9").exists() && path("mycli-output-LinkLn").is_symlink() && path(&alive).exists());
+    }
+
     struct Fixture { _dir: tempfile::TempDir, home: PathBuf, project: PathBuf, policy: Policy }
 
     fn fixture(network: bool) -> Fixture {
