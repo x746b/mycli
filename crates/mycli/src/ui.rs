@@ -617,10 +617,10 @@ mod demo {
 
         // Tool transcript
         let mut r = Renderer::new();
-        r.tool_start("Bash", &serde_json::json!({"command": "cd /opt/mycli/bin && python3 code_expr_parser.py"}));
-        r.tool_end("Bash", "3 + 4 * 2        = 11.0\n(1 + 2) * -(3 + 4) = -21.0\n1 / 0 -> ValueError\nall 12 checks passed\nextra line a\nextra line b\nextra line c", false, Duration::from_millis(2330));
-        r.tool_start("Read", &serde_json::json!({"file_path": "/opt/mycli/missing.rs"}));
-        r.tool_end("Read", "No such file or directory (os error 2)", true, Duration::from_millis(4));
+        r.tool_start("1", "Bash", &serde_json::json!({"command": "cd /opt/mycli/bin && python3 code_expr_parser.py"}));
+        r.tool_end("1", "Bash", "3 + 4 * 2        = 11.0\n(1 + 2) * -(3 + 4) = -21.0\n1 / 0 -> ValueError\nall 12 checks passed\nextra line a\nextra line b\nextra line c", false, Duration::from_millis(2330));
+        r.tool_start("1", "Read", &serde_json::json!({"file_path": "/opt/mycli/missing.rs"}));
+        r.tool_end("1", "Read", "No such file or directory (os error 2)", true, Duration::from_millis(4));
 
         // Markdown: a table, rendered whole.
         let md = "Result:\n\n| Step | a | b | q |\n|---|---:|---:|:-:|\n\

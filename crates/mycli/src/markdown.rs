@@ -131,15 +131,34 @@ impl Code {
         format!("╰{}╯\n", "─".repeat(Self::inner(width) + 2))
     }
 
+    /// The next line without a frame, cut to `width` columns.
+    pub fn bare(&mut self, line: &str, width: usize) -> String {
+        let color = std::env::var_os("NO_COLOR").is_none() && std::env::var("TERM").as_deref() != Ok("dumb");
+        let mut out = String::new();
+        for (style, text) in self.highlight(line) {
+            let fg = style.foreground;
+            if color { out.push_str(&format!("\x1b[38;2;{};{};{}m", fg.r, fg.g, fg.b)); }
+            out.push_str(text.trim_end_matches('\n').replace('\t', "    ").as_str());
+        }
+        if color { out.push_str("\x1b[0m"); }
+        crate::ui::truncate(&out, width)
+    }
+
+    /// Coloured pieces of the next line, with terminal controls replaced.
+    fn highlight(&mut self, line: &str) -> Vec<(syntect::highlighting::Style, String)> {
+        let line: String = line.chars().map(|c| if c.is_control() && c != '\n' && c != '\t' { '�' } else { c }).collect();
+        let ops = self.parse.parse_line(&line, &SYNTAXES).unwrap_or_default();
+        syntect::highlighting::HighlightIterator::new(&mut self.state, &ops, &line, &HIGHLIGHTER)
+            .map(|(style, text)| (style, text.to_string())).collect()
+    }
+
     /// The rows of the next line. Code never passes through math or table
     /// repair; only terminal controls are escaped.
     pub fn line(&mut self, line: &str, width: usize) -> String {
         use unicode_width::UnicodeWidthChar;
         let inner = Self::inner(width);
         let color = std::env::var_os("NO_COLOR").is_none() && std::env::var("TERM").as_deref() != Ok("dumb");
-        let line: String = line.chars().map(|c| if c.is_control() && c != '\n' && c != '\t' { '�' } else { c }).collect();
-        let ops = self.parse.parse_line(&line, &SYNTAXES).unwrap_or_default();
-        let ranges: Vec<_> = syntect::highlighting::HighlightIterator::new(&mut self.state, &ops, &line, &HIGHLIGHTER).collect();
+        let ranges = self.highlight(line);
         let mut out = String::from("│ ");
         let mut column = 0;
         for (style, text) in ranges {

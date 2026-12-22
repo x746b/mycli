@@ -53,6 +53,21 @@ class API(test_resize.API):
             say(CODE[CODE.index('value_40') + 11:] + '```\n\n| Name | Value |\n|---|---|\n| alpha | 1 |\n| be')
             gate('table')
             say('ta | 2 |\n\nEND-OF-CODE\n')
+        elif 'WRITE' in text:
+            send({'reasoning_content': '\n'})
+            for n in range(20): send({'reasoning_content': f'Thought number {n}.\n'})
+            gate('thinking')
+            say('I will write two files.\n')
+            for index, name in enumerate(('one.py', 'two.py')):
+                arguments = json.dumps({'file_path': name, 'content': CODE})
+                send({'tool_calls': [{'index': index, 'id': f'w{index}', 'type': 'function', 'function': {'name': 'Write', 'arguments': ''}}]})
+                half = arguments.index('line 40')
+                for part, state in ((arguments[:half], 'half'), (arguments[half:], 'whole')):
+                    for at in range(0, len(part), 50): send({'tool_calls': [{'index': index, 'function': {'arguments': part[at:at + 50]}}]})
+                    gate(f'{name} {state}')
+            send({}, 'tool_calls')
+            self.wfile.write(b'data: [DONE]\n\n')
+            return
         elif 'RUN' in text:
             gate('silent')
             send({'tool_calls': [{'index': 0, 'id': 'c1', 'type': 'function', 'function': {
@@ -127,6 +142,10 @@ def main():
             assert 'line 39' in text and 'value_40 =' in text and 'line 41' not in text
             rows, line = dock(text, 'typed ahead')
             assert line == len(rows) - 4, 'the input line must sit on the footer:\n' + text
+            tm('send-keys', '-t', 'main', 'C-u')
+            wait_for(lambda: 'typed' not in screen(), 'cleared input line')
+            send('typed ahead')
+            wait_for(lambda: '› typed ahead' in screen(), 'typed text')
             print('PASS: prose and code show up while they are written; typing ahead is visible')
 
             tm('resize-window', '-t', 'main', '-x', '70', '-y', '30')
@@ -177,8 +196,70 @@ def main():
             wait_for(lambda: 'TOOL-DONE' in screen() and 'working' not in screen(), 'tool result')
             text = everything()
             if show: print(f'━━━ done\n{screen().rstrip()}')
-            assert 'enter confirm' not in text and text.count('✓ allowed') == 1 and text.count('⎿ ✓') == 1
-            print('PASS: the clock runs in silence; early keys never answer an approval')
+            assert 'enter confirm' not in text and 'approval required' not in text and text.count('⎿ ✓') == 1
+            assert text.count('echo TOOL-OUTPUT') == 1, 'the call must be on screen once:\n' + text
+            print('PASS: the clock runs in silence; early keys never answer an approval; one block per call')
+
+            tm('send-keys', '-t', 'main', 'C-u')
+            enter('/clear')
+            time.sleep(.3)
+            enter('WRITE them')
+            text = at('thinking')
+            assert 'Thinking · ' in text and 'number 19' in text and 'number 14' in text and 'number 10.' not in text, text
+            tm('send-keys', '-t', 'main', 'C-o')
+            time.sleep(.4)
+            assert 'number 8.' in screen(), screen()
+            tm('send-keys', '-t', 'main', 'C-o')
+            time.sleep(.4)
+            go()
+            text = at('one.py half')
+            assert 'Thought for ' in text and 'number 19' not in text and 'I will write two files.' in text, text
+            assert re.search(r'Write  one.py  writing · 41 lines', text) and 'line 39' in text and 'line 10' not in text, text
+            dock(text)
+            go()
+            at('one.py whole')
+            go()
+            text = at('two.py half')
+            assert re.search(r'one.py  waiting\n.*two.py  writing · 41 lines', text), text
+            tm('resize-window', '-t', 'main', '-x', '70', '-y', '30')
+            time.sleep(.5)
+            dock(screen())
+            go()
+            at('two.py whole')
+            go()
+            for name, answer in (('one.py', 'y'), ('two.py', 'n')):
+                wait_for(lambda: 'approval required' in screen() and name in screen().split('approval required')[0].split('╭')[-1], f'question for {name}')
+                time.sleep(.2)
+                if show: print(f'━━━ {name}?\n{screen().rstrip()}')
+                tm('send-keys', '-t', 'main', answer)
+                wait_for(lambda: f'Write  {name}' in everything() and 'enter confirm' not in screen().split(f'Write  {name}')[-1] or 'two.py' in screen(), f'{name} done')
+            wait_for(lambda: 'TOOL-DONE' in screen() and 'working · ' not in screen(), 'end')
+            text = everything()
+            if show: print(f'━━━ written\n{text.rstrip()}')
+            assert (project / 'one.py').read_text() == CODE and not (project / 'two.py').exists()
+            assert text.count('Write  one.py') == 1 and text.count('Write  two.py') == 1 and 'approval required' not in text, text
+            assert '⎿ ✓' in text and '⎿ ✗' in text
+            tm('send-keys', '-t', 'main', 'C-o')
+            time.sleep(.6)
+            text = everything()
+            assert all(f'Thought number {n}.' in text for n in range(20)) and text.count(' ›') == 2, text
+            tm('send-keys', '-t', 'main', 'C-o')
+            time.sleep(.6)
+            assert 'Thought number' not in everything()
+            print('PASS: files show while they are written, thinking folds, ctrl+o opens all of it')
+
+            enter('WRITE again')
+            at('thinking')
+            go()
+            at('one.py half')
+            tm('send-keys', '-t', 'main', 'Escape')
+            wait_for(lambda: 'interrupted' in screen() and 'working · ' not in screen(), 'interruption')
+            time.sleep(.3)
+            text = screen()
+            if show: print(f'━━━ interrupted\n{text.rstrip()}')
+            assert 'writing' not in text and text.rstrip().split('\n')[-4].startswith(' ›'), text
+            for _ in range(4): go()
+            print('PASS: interrupting a write leaves nothing behind')
         finally:
             subprocess.run(['tmux', '-S', socket, 'kill-server'], env=env, stderr=subprocess.DEVNULL)
 

@@ -182,7 +182,11 @@ web_search=false
         os.write(fd, b'n')
         done = expect(b'ALL DONE', mark)
         os.write(fd, b'abcdefghijklmnop')  # a burst just as the answer ends
-        expect(b'yyyyyyyyyyyyyyyyabcdefghijklmnop', done)
+        # Shown while the answer ends, then handed to the line editor, which
+        # turns on bracketed paste when it starts to read.
+        expect(b'\x1b[?2004h', done)
+        editor = seen.index(b'\x1b[?2004h', done)
+        expect(b'yyyyyyyyyyyyyyyyabcdefghijklmnop', editor)
         os.write(fd, b'\x15/quit\r')
         expect(b'Keep this session', done)
         os.write(fd, b'n\r')

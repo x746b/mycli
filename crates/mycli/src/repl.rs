@@ -184,7 +184,10 @@ fn permission_prompt(req: &PermissionRequest, offer_session: bool) -> char {
     let options = options.as_slice();
     let mut sel: usize = 0;
 
-    crate::transcript::block(crate::blocks::Block::Approval(req.clone()));
+    // Part of the live block, unless it is too long to be seen whole there.
+    let about = || crate::blocks::Block::Approval(req.clone());
+    let inside = keys::stdin_is_tty() && crate::transcript::fits(&about());
+    if !inside { crate::transcript::block(about()); }
 
     if !keys::stdin_is_tty() {
         keys::unpark();
@@ -204,7 +207,7 @@ fn permission_prompt(req: &PermissionRequest, offer_session: bool) -> char {
     let mut stderr = io::stderr();
     // Single-shot mode on a terminal has no live part; the line is rewritten.
     let mut show = |selected, again| {
-        if working { return crate::transcript::dialog(Some(choice(selected))); }
+        if working { return crate::transcript::dialog(inside.then(about), Some(choice(selected))); }
         if again { let _ = execute!(stderr, cursor::MoveUp(1), terminal::Clear(terminal::ClearType::CurrentLine)); }
         let _ = write!(stderr, "{}\r\n", choice(selected).draw());
         let _ = stderr.flush();
@@ -236,7 +239,7 @@ fn permission_prompt(req: &PermissionRequest, offer_session: bool) -> char {
     keys::unpark();
 
     // Replace the options line with the outcome
-    if working { crate::transcript::dialog(None); } else { let _ = execute!(stderr, cursor::MoveUp(1), terminal::Clear(terminal::ClearType::CurrentLine)); }
+    if working { crate::transcript::dialog(None, None); } else { let _ = execute!(stderr, cursor::MoveUp(1), terminal::Clear(terminal::ClearType::CurrentLine)); }
     let label = match result {
         'y' => format!("  {GREEN}✓ allowed{RESET}"),
         's' => format!(
@@ -245,7 +248,8 @@ fn permission_prompt(req: &PermissionRequest, offer_session: bool) -> char {
         ),
         _ => format!("  {RED}✗ denied{RESET}"),
     };
-    eprintln!("{label}\r");
+    // The block of the call shows the outcome; only a lasting choice is noted.
+    if !inside || result == 's' { eprintln!("{label}\r"); }
 
     result
 }
@@ -355,13 +359,9 @@ impl Highlighter for MyHelper {
 impl Validator for MyHelper {}
 impl Helper for MyHelper {}
 
-/// Ctrl+O at the prompt flips reasoning visibility.
+/// Ctrl+O at the prompt opens or folds the reasoning in the whole conversation.
 ///
-/// The handler cannot print into the line being edited without corrupting it,
-/// so feedback goes to the status bar, which is drawn on the reserved bottom
-/// row between a cursor save/restore pair and is therefore safe to repaint at
-/// any time. The new setting applies to the next model turn; `/thinking last`
-/// prints a block that already streamed in collapsed form.
+/// The repaint of the prompt draws the transcript again.
 struct ToggleThinking;
 struct ViewOutput;
 impl ConditionalEventHandler for ViewOutput {
@@ -400,9 +400,8 @@ impl ConditionalEventHandler for ToggleThinking {
         _positive: bool,
         _ctx: &rustyline::EventContext<'_>,
     ) -> Option<Cmd> {
-        render::toggle_thinking();
-        status::draw();
-        Some(Cmd::Noop)
+        crate::blocks::toggle_thoughts();
+        Some(Cmd::Repaint)
     }
 }
 
@@ -1094,8 +1093,11 @@ async fn run_prompt(
                     "compacted to {messages_after} messages (~{tokens_freed} tokens freed)"
                 ));
             }
-            AgentEvent::ToolStart { name, input, .. } => renderer.tool_start(&name, &input),
+            AgentEvent::ToolInputStart { id, name } => renderer.tool_input_start(&id, &name),
+            AgentEvent::ToolInputDelta { id, partial_json } => renderer.tool_input(&id, &partial_json),
+            AgentEvent::ToolStart { id, name, input } => renderer.tool_start(&id, &name, &input),
             AgentEvent::ToolEnd {
+                id,
                 name,
                 result,
                 metadata,
@@ -1104,14 +1106,15 @@ async fn run_prompt(
                 ..
             } => {
                 crate::output_view::record(&name, &result, metadata.as_ref(), is_error, duration);
-                renderer.tool_end(&name, &result, is_error, duration);
+                renderer.tool_end(&id, &name, &result, is_error, duration);
             },
             AgentEvent::Error(msg) => {
                 // An interrupted turn surfaces as an error from the runner;
                 // the user already saw the interrupt notice, so don't shout.
                 if msg == "Cancelled" {
-                    renderer.flush();
+                    renderer.stopped();
                 } else {
+                    renderer.stopped();
                     renderer.error(&msg);
                 }
                 break;

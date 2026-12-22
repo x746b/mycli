@@ -186,12 +186,18 @@ def main():
             wait_for('FIRST-HALF')
             text = resize(70, 30)
             check(text, 70, 30)
-            assert text.count('FIRST-HALF') == 1 and 'SECOND-HALF' not in text and text.count('✻ Thinking') == 1
+            assert text.count('FIRST-HALF') == 1 and 'SECOND-HALF' not in text and text.count('✻ Thought for') == 1
             server.gate.set()
             wait_for('SECOND-HALF')
             text = resize(100, 30)
             check(text, 100, 30)
-            assert text.index('FIRST-HALF') < text.index('SECOND-HALF') and '│ Thinking about this for a while' in text
+            assert text.index('FIRST-HALF') < text.index('SECOND-HALF') and 'Thinking about this' not in text
+            tm('send-keys', '-t', 'main', 'C-o')
+            time.sleep(.5)
+            text = settled()
+            check(text, 100, 30)
+            assert '│ Thinking about this for a while' in text
+            tm('send-keys', '-t', 'main', 'C-o')
             print('PASS: resizing while the model answers')
 
             send('RUN')
@@ -202,11 +208,11 @@ def main():
                 check(text, cols, rows)
                 assert text.count('approval required') == 1 and len(re.findall(r'^ +Yes ', text, re.M)) == 1, text
             tm('send-keys', '-t', 'main', 'y')
-            wait_for('✓ allowed')
+            wait_for('⎿ ✓')
             time.sleep(.5)
             text = resize(90, 30)
             check(text, 90, 30)
-            assert text.count('✓ allowed') == 1 and 'enter confirm' not in text and '⎿ ✓' in text
+            assert text.count('echo TOOL-OUTPUT') == 1 and 'enter confirm' not in text and '⎿ ✓' in text
             print('PASS: resizing an open approval dialog, and the finished one')
 
             send('/model')

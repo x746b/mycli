@@ -232,8 +232,17 @@ impl Transcript {
         let mut out: Vec<String> = Vec::new();
         if !unfinished.is_empty() { out.push(unfinished.to_string()); }
         out.extend(drawn.trim_end_matches('\n').split('\n').filter(|_| !drawn.is_empty()).map(String::from));
-        let limit = LIVE_ROWS.min(room - dock.len());
-        if out.len() > limit { out.drain(..out.len() - limit); }
+        let limit = if live.dialog.is_some() { room - dock.len() } else { LIVE_ROWS.min(room - dock.len()) };
+        if out.len() > limit {
+            let hidden = out.len() - limit;
+            out.drain(..hidden);
+            // Never let someone approve a command they cannot see all of.
+            if live.dialog.is_some() {
+                if let Some(first) = out.first_mut() {
+                    *first = format!("  {}… {} rows above are hidden, make the window larger{RESET}", crate::ui::YELLOW, hidden + 1);
+                }
+            }
+        }
         out.resize((height.min(room)).saturating_sub(dock.len()).max(out.len()), String::new());
         out.extend(dock);
         for row in &mut out { *row = crate::ui::truncate(row, cols); }
@@ -401,11 +410,33 @@ fn change(update: impl FnOnce(&mut Live)) {
 /// Show what is being generated; it is not part of the transcript yet.
 pub fn generating(block: Option<Block>) { change(|live| live.block = block); }
 
+/// Change what is being generated without copying it.
+pub fn regenerate(update: impl FnOnce(&mut Block)) {
+    change(|live| if let Some(block) = &mut live.block { update(block); });
+}
+
+/// Draw everything again, because blocks now look different. While the line
+/// editor reads, it has to repaint its prompt for this to happen.
+pub fn refresh() {
+    let mut t = TRANSCRIPT.lock();
+    for item in &mut t.items { item.width = 0; }
+    t.size = (0, 0);
+}
+
+/// Would `block` and a question fit into the live part?
+pub fn fits(block: &Block) -> bool {
+    let rows = block.draw().trim_end_matches('\n').lines().count();
+    working() && rows + 3 <= status::free_rows(size().1).saturating_sub(1)
+}
+
 /// Ask something in the live part, or end that. On screen when this returns, so
 /// no key can answer a question that is not visible yet.
-pub fn dialog(block: Option<Block>) {
+///
+/// `about` is what the question is about, unless it is already printed.
+pub fn dialog(about: Option<Block>, block: Option<Block>) {
     let mut t = TRANSCRIPT.lock();
     let Some(live) = &mut t.live else { return };
+    if about.is_some() || block.is_none() { live.block = about; }
     live.dialog = block;
     live.changed = true;
     let text = t.paint();

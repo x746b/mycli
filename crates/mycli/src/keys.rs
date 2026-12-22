@@ -178,6 +178,7 @@ fn type_ahead(code: crossterm::event::KeyCode, modifiers: crossterm::event::KeyM
             if buf.len() < TYPEAHEAD_CAP { buf.push(c); }
         }
         KeyCode::Backspace => { buf.pop(); }
+        KeyCode::Char('u') if modifiers.contains(KeyModifiers::CONTROL) => buf.clear(),
         _ => return,
     }
     let text = buf.clone();
@@ -245,8 +246,7 @@ fn watch(stop: Arc<AtomicBool>, cancel: CancellationToken) {
             KeyCode::Char('o') | KeyCode::Char('O')
                 if modifiers.contains(KeyModifiers::CONTROL) =>
             {
-                render::toggle_thinking();
-                crate::status::draw();
+                crate::blocks::toggle_thoughts();
             }
             _ => type_ahead(code, modifiers),
         }

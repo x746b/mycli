@@ -17,6 +17,17 @@ pub enum AgentEvent {
     ThinkingDelta(String),
 
     // Tool lifecycle
+    /// The model began to write a tool call. For display: the call runs only
+    /// after `ToolStart`, which has the complete input.
+    ToolInputStart {
+        name: String,
+        id: String,
+    },
+    /// The next piece of its input, as unfinished JSON.
+    ToolInputDelta {
+        id: String,
+        partial_json: String,
+    },
     ToolStart {
         name: String,
         id: String,

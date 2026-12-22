@@ -1,6 +1,11 @@
 # MyCLI 3.0.0: live, modern UI
 
-Status: agreed 2026-12-22. Modern is the default style; a finished write shows as one line.
+Status: agreed 2026-12-22, steps 1 to 4 done.
+
+Changed after trying steps 1 and 2: the user likes the look with frames and keeps
+it. There is no second style and no style setting. The "modern" sketches below
+stay as a record of the first idea; what holds is one block per tool call, live
+output and folded thinking.
 
 ## Goals
 
@@ -110,15 +115,15 @@ Each step is a commit that works and passes all tests.
    columns and counts them.
 1. **Blocks.** Done. Move drawing into `blocks.rs`; output stays identical to 2.8.0.
 2. **Live part and dock**, with streaming code and tables. Done.
-3. **Live tool input**, approval inside the block.
+3. **Live tool input**, approval inside the block. Done.
    With oMLX, which sends calls in one piece: a "working · 12s" clock.
-4. **Thinking** folds; empty thinking blocks are not shown.
+4. **Thinking** folds; empty thinking blocks are not shown. Done.
 5. **To-do list.** `TodoWrite` exists in `cersei-tools` but no tool tier offers it.
    Add it to medium and full, never to simple, with a switch in `/settings`
    (`todos`, on by default). Compare benchmark results before and after:
    one more tool can distract a small model.
-6. **Modern style** and the setting. Readable summaries for background tools
-   instead of raw JSON.
+6. Readable summaries for background tools instead of raw JSON. (The modern
+   style and its setting are dropped, see above.)
 7. Trial on Kali and Mac, screenshots, README, release.
 
 ## Risks

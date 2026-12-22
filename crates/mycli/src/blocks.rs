@@ -6,7 +6,8 @@ use crate::ui::{self, ACCENT, BOLD, DIM, GREEN, ITALIC, RED, RESET, YELLOW};
 use cersei_tools::permissions::PermissionRequest;
 use cersei_tools::PermissionLevel;
 use serde_json::Value;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 /// How many lines of a successful tool's output to echo inline.
 const RESULT_PREVIEW: usize = 6;
@@ -29,12 +30,40 @@ pub enum Block {
     Choice { labels: Vec<&'static str>, selected: usize },
     /// Reasoning, which grows while it streams.
     Thinking { title: bool, text: String },
+    /// Reasoning in the live part: its last rows.
+    Reasoning { text: String, since: Instant },
+    /// Finished reasoning: one line, or all of it while [`open_thoughts`].
+    Thought { text: String, secs: u64 },
+    /// Tool calls that have not finished: being written, waiting or running.
+    Calls(Vec<Call>),
     /// Reasoning printed again on request.
     Recall(String),
     ToolCall { name: String, summary: String, path: Option<String>, input: Option<String> },
     ToolResult { head: String, lines: Vec<String>, more: usize, is_error: bool, whole: bool },
     Approval(PermissionRequest),
     Error(String),
+}
+
+/// A tool call in the live part.
+#[derive(Clone)]
+pub struct Call {
+    pub id: String,
+    pub name: String,
+    /// The input so far, as unfinished JSON.
+    pub json: String,
+    /// Set when it runs.
+    pub since: Option<Instant>,
+}
+
+/// Whether finished reasoning is shown in full. Ctrl+O changes it for the whole
+/// conversation at once.
+static THOUGHTS_OPEN: AtomicBool = AtomicBool::new(false);
+
+pub fn open_thoughts() -> bool { THOUGHTS_OPEN.load(Ordering::Relaxed) }
+
+pub fn toggle_thoughts() {
+    THOUGHTS_OPEN.fetch_xor(true, Ordering::Relaxed);
+    crate::transcript::refresh();
 }
 
 impl Block {
@@ -70,7 +99,9 @@ impl Block {
     pub fn len(&self) -> usize {
         match self {
             Block::Text(text) | Block::Recall(text) | Block::Error(text)
-            | Block::Answer { text, .. } | Block::Code { text, .. } | Block::Thinking { text, .. } => text.len(),
+            | Block::Answer { text, .. } | Block::Code { text, .. } | Block::Thinking { text, .. }
+            | Block::Reasoning { text, .. } | Block::Thought { text, .. } => text.len(),
+            Block::Calls(calls) => calls.iter().map(|call| call.json.len()).sum(),
             Block::ToolCall { summary, input, .. } => summary.len() + input.as_ref().map_or(0, String::len),
             Block::ToolResult { lines, .. } => lines.iter().map(String::len).sum(),
             Block::Approval(request) => request.tool_input.to_string().len(),
@@ -97,6 +128,16 @@ impl Block {
                 let title = if *title { format!("  {DIM}{ITALIC}✻ Thinking{RESET}\n") } else { String::new() };
                 format!("\n{title}{}", thinking_rows(text, thinking_width()))
             }
+            Block::Reasoning { text, since } => draw_reasoning(text, since.elapsed().as_secs()),
+            Block::Thought { text, secs } => {
+                let title = format!("\n  {DIM}{ITALIC}✻ Thought for {}{RESET}", ui::duration((*secs).max(1)));
+                if open_thoughts() {
+                    format!("{title}\n{}", thinking_rows(text, thinking_width()))
+                } else {
+                    format!("{title}{DIM} · ctrl+o to show{RESET}\n")
+                }
+            }
+            Block::Calls(calls) => draw_calls(calls),
             Block::Recall(text) => {
                 let rows: String = ui::wrap(text, thinking_width()).iter().map(|line| format!("  {DIM}│ {line}{RESET}\n")).collect();
                 format!("\n  {DIM}{ITALIC}✻ Thinking (replay){RESET}\n{rows}")
@@ -153,6 +194,18 @@ fn thinking_rows(text: &str, width: usize) -> String {
     out
 }
 
+/// Rows of reasoning shown while the model thinks.
+const REASONING_ROWS: usize = 6;
+
+fn draw_reasoning(text: &str, secs: u64) -> String {
+    let title = format!("\n  {DIM}{ITALIC}✻ Thinking{RESET}{DIM} · {}{RESET}\n", ui::duration(secs));
+    if !crate::render::thinking_visible() && !open_thoughts() { return title; }
+    let rows = thinking_rows(text, thinking_width());
+    let keep = if open_thoughts() { usize::MAX } else { REASONING_ROWS };
+    let skip = rows.lines().count().saturating_sub(keep);
+    title + &rows.split_inclusive('\n').skip(skip).collect::<String>()
+}
+
 // ─── Tools ──────────────────────────────────────────────────────────────────
 
 fn draw_tool_call(name: &str, summary: &str, path: Option<&str>, input: Option<&str>) -> String {
@@ -168,6 +221,50 @@ fn draw_tool_call(name: &str, summary: &str, path: Option<&str>, input: Option<&
     }
     out.push_str("\r\n");
     if let Some(input) = input { out.push_str(&format!("    input: {input}\r\n")); }
+    out
+}
+
+/// Rows of a file shown while the model writes it.
+const WRITING_ROWS: usize = 12;
+
+fn draw_calls(calls: &[Call]) -> String {
+    let mut out = String::new();
+    for (at, call) in calls.iter().enumerate() {
+        let (icon, color) = ui::tool_style(&call.name);
+        let content = ["content", "new_string"].iter().find_map(|key| crate::partial::field(&call.json, key));
+        let state = match (&call.since, &content) {
+            (Some(since), _) => format!("running · {}", ui::duration(since.elapsed().as_secs())),
+            (None, _) if at + 1 < calls.len() => "waiting".to_string(),
+            (None, Some(content)) => format!("writing · {} lines", content.lines().count()),
+            (None, None) => "writing".to_string(),
+        };
+        let target = ["file_path", "command", "pattern", "url"].iter()
+            .find_map(|key| crate::partial::field(&call.json, key)).unwrap_or_default();
+        let target = target.split_whitespace().collect::<Vec<_>>().join(" ");
+        let room = ui::panel_width().saturating_sub(ui::display_width(&call.name) + state.len() + 9);
+        out.push_str(&format!("{}  {color}{BOLD}{icon} {}{RESET}  {DIM}{}  {state}{RESET}\n",
+            if at == 0 || calls[at - 1].since.is_some() { "\n" } else { "" }, call.name,
+            ui::truncate(&crate::output_view::safe_text(&target), room)));
+        if let (None, Some(content), true) = (&call.since, &content, at + 1 == calls.len()) {
+            out.push_str(&last_lines(content, &target, WRITING_ROWS));
+        }
+    }
+    out
+}
+
+/// The end of a file, numbered and coloured.
+fn last_lines(content: &str, path: &str, rows: usize) -> String {
+    let lines: Vec<&str> = content.lines().collect();
+    let first = lines.len().saturating_sub(rows);
+    let language = std::path::Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or("");
+    let mut view = crate::markdown::Code::new(language);
+    let width = ui::wrap_width().saturating_sub(9);
+    let mut out = String::new();
+    // Start a little earlier, so that colours have some context.
+    for (at, line) in lines.iter().enumerate().skip(first.saturating_sub(100)) {
+        let drawn = view.bare(&format!("{line}\n"), width);
+        if at >= first { out.push_str(&format!("  {DIM}{:>5}{RESET}  {drawn}\n", at + 1)); }
+    }
     out
 }
 
@@ -254,6 +351,17 @@ mod tests {
         let rows = |width| ui::strip_ansi(&thinking_rows("\n\none two three\n\n\nfour\n\n", width));
         assert_eq!(rows(40), "  │ one two three\n  │\n  │ four\n");
         assert_eq!(rows(8), "  │ one two\n  │ three\n  │\n  │ four\n");
+    }
+
+    #[test]
+    fn a_call_being_written_shows_its_end() {
+        let content: String = (1..=30).map(|n| format!("x = {n}\n")).collect();
+        let json = format!(r#"{{"file_path": "a.py", "content": {}}}"#, serde_json::json!(content));
+        let call = |json: &str, since| Call { id: "1".into(), name: "Write".into(), json: json.into(), since };
+        let drawn = ui::strip_ansi(&draw_calls(&[call(&json[..json.len() - 8], None)]));
+        assert!(drawn.contains("Write  a.py  writing · 30 lines") && drawn.contains("   29  x = 29") && !drawn.contains("x = 5\n"), "{drawn}");
+        let drawn = ui::strip_ansi(&draw_calls(&[call(&json, Some(Instant::now())), call("{", None)]));
+        assert!(drawn.contains("a.py  running · 0s") && !drawn.contains("x = 29") && drawn.contains("Write    writing"), "{drawn}");
     }
 
     #[test]

@@ -14,6 +14,7 @@ mod latex_layout;
 mod links;
 mod markdown;
 mod output_view;
+mod partial;
 mod prompts;
 mod reasoning_cache;
 mod reasoning_discovery;

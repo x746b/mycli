@@ -5,7 +5,7 @@
 
 use crate::markdown;
 use crate::ui::{self, ACCENT, BOLD, DIM, ITALIC, RESET, YELLOW};
-use crate::blocks::{self, Block};
+use crate::blocks::{self, Block, Call};
 use crate::transcript;
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -56,13 +56,6 @@ pub fn model_reasons() -> Option<bool> {
     }
 }
 
-/// Flip reasoning visibility. Returns the new state.
-pub fn toggle_thinking() -> bool {
-    let next = !thinking_visible();
-    set_thinking_visible(next);
-    next
-}
-
 /// Emit model output verbatim instead of rendering it as markdown.
 /// Enabled with MYCLI_RAW=1 (any value except empty or "0").
 fn raw_mode() -> bool {
@@ -89,6 +82,12 @@ pub struct Renderer {
     last_thinking: String,
     /// The code block being streamed, and its fence.
     code: Option<StreamedCode>,
+    /// The header of the running call, until its result is known.
+    pending: Option<Block>,
+    /// Tool calls that are written but not finished, in order.
+    calls: Vec<Call>,
+    /// When the current reasoning began.
+    think_since: std::time::Instant,
     /// Set once per turn, so the assistant's first text block gets a marker.
     text_block_open: bool,
     /// Non-blank reasoning lines emitted in the current block.
@@ -129,6 +128,9 @@ impl Renderer {
             think_line: String::new(),
             last_thinking: String::new(),
             code: None,
+            pending: None,
+            calls: Vec::new(),
+            think_since: std::time::Instant::now(),
             text_block_open: false,
             think_emitted: 0,
             think_pending_blank: false,
@@ -250,6 +252,9 @@ impl Renderer {
             self.begin_thinking();
         }
         self.think_text.push_str(delta);
+        if transcript::working() {
+            return transcript::regenerate(|block| if let Block::Reasoning { text, .. } = block { text.push_str(delta); });
+        }
 
         if !thinking_visible() {
             self.draw_collapsed_thinking();
@@ -289,6 +294,10 @@ impl Renderer {
         self.think_pending_blank = false;
         self.flush_text_buffer();
         self.text_block_open = false;
+        if transcript::working() {
+            self.think_since = std::time::Instant::now();
+            return transcript::generating(Some(Block::Reasoning { text: String::new(), since: self.think_since }));
+        }
         // Also when hidden: Ctrl+O may reveal the rest of the block. The
         // collapsed indicator overwrites its line, so it gets one of its own.
         self.think_item = transcript::block(Block::Thinking { title: thinking_visible(), text: String::new() });
@@ -317,7 +326,7 @@ impl Renderer {
     fn draw_collapsed_thinking(&self) {
         let chars = self.think_text.chars().count();
         let text = format!("  {DIM}{ITALIC}✻ Thinking… {chars} chars · ctrl+o to show{RESET}");
-        if transcript::working() { transcript::generating(Some(Block::Text(text))) } else { transcript::line(text) }
+        transcript::line(text);
     }
 
     fn end_thinking(&mut self) {
@@ -325,6 +334,16 @@ impl Renderer {
             return;
         }
         self.in_thinking = false;
+        if transcript::working() {
+            transcript::generating(None);
+            // Some models open and close their reasoning without any.
+            if !self.think_text.trim().is_empty() {
+                let text = self.think_text.trim_matches('\n').to_string();
+                transcript::block(Block::Thought { text, secs: self.think_since.elapsed().as_secs() });
+                self.last_thinking = std::mem::take(&mut self.think_text);
+            }
+            return;
+        }
         if thinking_visible() && !raw_mode() {
             if !self.think_line.is_empty() {
                 self.emit_thinking_line("\n");
@@ -332,10 +351,6 @@ impl Renderer {
             self.think_pending_blank = false;
         } else if !raw_mode() {
             self.think_line.clear();
-            if transcript::working() {
-                let chars = self.think_text.chars().count();
-                eprint!("  {DIM}{ITALIC}✻ Thinking… {chars} chars · ctrl+o to show{RESET}");
-            }
             eprintln!();
         }
         self.last_thinking = std::mem::take(&mut self.think_text);
@@ -353,7 +368,29 @@ impl Renderer {
 
     // ─── Tools ──────────────────────────────────────────────────────────────
 
-    pub fn tool_start(&mut self, name: &str, input: &serde_json::Value) {
+    /// The model begins to write a tool call.
+    pub fn tool_input_start(&mut self, id: &str, name: &str) {
+        if !transcript::working() || raw_mode() { return; }
+        self.flush();
+        self.calls.push(Call { id: id.into(), name: name.into(), json: String::new(), since: None });
+        self.show_calls();
+    }
+
+    pub fn tool_input(&mut self, id: &str, json: &str) {
+        let Some(call) = self.calls.iter_mut().find(|call| call.id == id) else { return };
+        call.json.push_str(json);
+        transcript::regenerate(|block| {
+            if let Block::Calls(calls) = block {
+                if let Some(call) = calls.iter_mut().find(|call| call.id == id) { call.json.push_str(json); }
+            }
+        });
+    }
+
+    fn show_calls(&self) {
+        transcript::generating((!self.calls.is_empty()).then(|| Block::Calls(self.calls.clone())));
+    }
+
+    pub fn tool_start(&mut self, id: &str, name: &str, input: &serde_json::Value) {
         self.in_tool = true;
         // Everything the previous events produced must be on screen before the
         // policy is allowed to draw a dialog.
@@ -363,12 +400,23 @@ impl Renderer {
         }
         self.await_permission_decision();
         self.text_block_open = false;
-
-        transcript::block(Block::tool_call(name, input));
+        self.pending = Some(Block::tool_call(name, input));
+        if transcript::working() {
+            // One block for the whole call, printed when it is done.
+            self.calls.retain(|call| call.id != id);
+            let running = Call { id: id.into(), name: name.into(), json: input.to_string(), since: Some(std::time::Instant::now()) };
+            self.calls.insert(0, running);
+            self.show_calls();
+        } else if let Some(call) = self.pending.take() {
+            transcript::block(call);
+        }
     }
 
-    pub fn tool_end(&mut self, name: &str, result: &str, is_error: bool, duration: Duration) {
+    pub fn tool_end(&mut self, id: &str, name: &str, result: &str, is_error: bool, duration: Duration) {
         self.in_tool = false;
+        self.calls.retain(|call| call.id != id);
+        self.show_calls();
+        if let Some(call) = self.pending.take() { transcript::block(call); }
         transcript::block(Block::tool_result(name, result, is_error, duration));
     }
 
@@ -405,8 +453,16 @@ impl Renderer {
 
     // ─── Lifecycle ──────────────────────────────────────────────────────────
 
-    fn flush_text_buffer(&mut self) {
+    /// After an interruption: what ran leaves its header, the rest is gone.
+    fn drop_calls(&mut self) {
+        self.calls.clear();
+        self.in_tool = false;
         transcript::generating(None);
+        if let Some(call) = self.pending.take() { transcript::block(call); }
+    }
+
+    fn flush_text_buffer(&mut self) {
+        if self.calls.is_empty() { transcript::generating(None); }
         if let Some(mut code) = self.code.take() {
             // The model stopped inside the block; close it as it is.
             let rest = std::mem::take(&mut self.buffer);
@@ -430,9 +486,16 @@ impl Renderer {
         let _ = io::stderr().flush();
     }
 
+    /// The turn ended early.
+    pub fn stopped(&mut self) {
+        self.flush();
+        self.drop_calls();
+    }
+
     pub fn complete(&mut self) {
         self.flush();
         self.text_block_open = false;
+        self.drop_calls();
         println!();
     }
 
@@ -582,12 +645,4 @@ mod tests {
         assert_eq!(version_pad(logo, " bbbb", "v100.200.300-rc1"), 1);
     }
 
-    #[test]
-    fn thinking_toggle_round_trips() {
-        let start = thinking_visible();
-        let flipped = toggle_thinking();
-        assert_eq!(flipped, !start);
-        set_thinking_visible(start);
-        assert_eq!(thinking_visible(), start);
-    }
 }

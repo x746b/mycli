@@ -61,7 +61,7 @@ pub const GROUPS: &[Group] = &[
             notes: &["Starting level: --reasoning, then reasoning_effort in config/profile, then the preset."] },
         Command { name: "thinking", aliases: &["think"], summary: "Show, hide or switch model thinking",
             usages: &[
-                usage!("/thinking", "Toggle reasoning display (same as ctrl+o)"),
+                usage!("/thinking", "Turn reasoning on or off (ctrl+o only folds it)"),
                 usage!("/thinking on|off", "Turn thinking on or off at the model level where supported"),
                 usage!("/thinking last", "Reprint the last reasoning block"),
             ], notes: &[] },
@@ -191,7 +191,7 @@ pub const GROUPS: &[Group] = &[
 
 const SHORTCUTS: &[(&str, &str)] = &[
     ("ctrl+u", "Clear the entire input (ctrl+y restores it)"),
-    ("ctrl+o", "Toggle reasoning display"),
+    ("ctrl+o", "Show or fold the model's thinking"),
     ("ctrl+t", "Browse full tool output (queued while a turn runs)"),
     ("ctrl+c", "Interrupt the current turn (twice to force exit)"),
     ("ctrl+d", "Exit"),

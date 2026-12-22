@@ -479,6 +479,7 @@ async fn run_agent_streaming_inner(
         let mut partial_text = String::new();
         let mut partial_thinking = String::new();
         let mut response_finished = false;
+        let mut tool_ids = std::collections::HashMap::<usize, String>::new();
         // Process stream events
         loop {
             let event = tokio::select! {
@@ -507,6 +508,15 @@ async fn run_agent_streaming_inner(
                         .send(AgentEvent::ThinkingDelta(thinking.clone()))
                         .await;
                     agent.emit(AgentEvent::ThinkingDelta(thinking.clone()));
+                }
+                StreamEvent::ContentBlockStart { index, block_type, id: Some(id), name: Some(name) } if block_type == "tool_use" => {
+                    tool_ids.insert(*index, id.clone());
+                    let _ = event_tx.send(AgentEvent::ToolInputStart { name: name.clone(), id: id.clone() }).await;
+                }
+                StreamEvent::InputJsonDelta { index, partial_json } => {
+                    if let Some(id) = tool_ids.get(index) {
+                        let _ = event_tx.send(AgentEvent::ToolInputDelta { id: id.clone(), partial_json: partial_json.clone() }).await;
+                    }
                 }
                 StreamEvent::Error { message } => {
                     save_interrupted_response(agent, &partial_text, &partial_thinking).await?;
