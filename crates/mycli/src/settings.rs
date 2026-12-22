@@ -76,6 +76,7 @@ fn build(facts: &Facts) -> Menu {
         Item::new("tools", "Tools", "simple: Read, Write, Bash · medium: + Edit, Glob, Grep, background commands · full: + WebFetch, skills, MCP", Value::choice(pairs([("simple", "simple"), ("medium", "medium"), ("full", "full")]), config::resolve_tool_tier(config))).resets(),
         Item::new("todos", "To-do list", "Let the model show its plan for longer work. Not used with simple tools.", Value::Toggle(config.todos)),
         Item::new("predictions", "Word prediction", "Show the rest of the word you type in grey; Tab accepts it. Learned on this machine from your earlier prompts, nothing is sent.", Value::Toggle(config.predictions)),
+        Item::new("suggestions", "Next prompt", "After an answer, suggest what you may ask next; Tab takes it. One more short request to the model. auto: local models only.", Value::choice(pairs([("auto", "auto"), ("on", "on"), ("off", "off")]), &config.suggestions)),
     ];
     let network = match config.sandbox.network { None => "auto", Some(true) => "on", Some(false) => "off" };
     let sandbox = vec![
@@ -136,7 +137,7 @@ fn commands(menu: &Menu, saving: bool, config: &Config) -> Vec<String> {
             "allow" => format!("/sandbox allow {value}"),
             "audit" if value == "off" => "/audit off".into(),
             "audit" => format!("/audit on {value}"),
-            id @ ("max_turns" | "max_tokens" | "web_search" | "todos" | "predictions" | "network") => format!("/set {id} {value}"),
+            id @ ("max_turns" | "max_tokens" | "web_search" | "todos" | "predictions" | "suggestions" | "network") => format!("/set {id} {value}"),
             id if id.starts_with("mcp:") => format!("/set {id} {value}"),
             _ => return None,
         })
@@ -174,11 +175,12 @@ pub fn set(config: &mut Config, args: &str) -> Result<()> {
         "web_search" => config.web_search = switch()?,
         "todos" => config.todos = switch()?,
         "predictions" => config.predictions = switch()?,
+        "suggestions" => config.suggestions = match value { "auto" | "on" | "off" => value.into(), _ => bail!("/set suggestions: use auto, on or off") },
         "network" => config.sandbox.network = if value == "auto" { None } else { Some(switch()?) },
         "audit_start" | "links" => bail!("{} is read when mycli starts. Choose \"Apply and save\" in /settings to change it.", if name == "links" { "Clickable paths" } else { "Recording in every session" }),
         _ => {
             let Some(server) = name.strip_prefix("mcp:") else {
-                bail!("Usage: /set max_turns|max_tokens <number> · /set web_search|todos|predictions on|off · /set network auto|on|off · /set mcp:<server> on|off");
+                bail!("Usage: /set max_turns|max_tokens <number> · /set web_search|todos|predictions on|off · /set network|suggestions auto|on|off · /set mcp:<server> on|off");
             };
             let on = switch()?;
             match config.mcp_servers.get_mut(server) {
@@ -272,6 +274,7 @@ fn edit(document: &mut DocumentMut, menu: &Menu, config: &Config, only_default: 
             "web_search" => ("web_search", on.into()),
             "todos" => ("todos", on.into()),
             "predictions" => ("predictions", on.into()),
+            "suggestions" => ("suggestions", text.into()),
             _ => continue,
         };
         match profile {
@@ -464,8 +467,8 @@ args = ["--token", "SECRET-ARG"]
     #[test]
     fn set_validates() {
         let mut c = config();
-        for good in ["max_turns 50", "web_search off", "todos off", "predictions off", "network off", "network auto", "mcp:vault off"] { set(&mut c, good).unwrap(); }
-        assert!(c.max_turns == 50 && !c.web_search && !c.todos && !c.predictions && c.sandbox.network.is_none() && !c.mcp_servers["vault"].enabled);
-        for bad in ["", "max_turns", "max_turns 0", "web_search maybe", "mcp:none on", "api_key x"] { assert!(set(&mut c, bad).is_err(), "{bad}"); }
+        for good in ["max_turns 50", "web_search off", "todos off", "predictions off", "suggestions off", "network off", "network auto", "mcp:vault off"] { set(&mut c, good).unwrap(); }
+        assert!(c.max_turns == 50 && !c.web_search && !c.todos && !c.predictions && c.suggestions == "off" && c.sandbox.network.is_none() && !c.mcp_servers["vault"].enabled);
+        for bad in ["", "max_turns", "max_turns 0", "web_search maybe", "suggestions maybe", "mcp:none on", "api_key x"] { assert!(set(&mut c, bad).is_err(), "{bad}"); }
     }
 }

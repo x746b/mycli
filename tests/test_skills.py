@@ -116,6 +116,7 @@ def main():
             home = root / "home"
             home.mkdir()
             (config / "config.toml").write_text(f'''model="mock-model"
+suggestions="off"
 base_url="http://127.0.0.1:{server.server_port}/v1"
 context_window=32768
 tool_tier="full"

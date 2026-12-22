@@ -35,7 +35,12 @@ pub fn note_reasoning() {
     REASONING_SEEN.store(true, Ordering::Relaxed);
 }
 
+/// Whether the last turn ended with an answer, not with an error.
+static ANSWERED: AtomicBool = AtomicBool::new(false);
+pub fn answered() -> bool { ANSWERED.load(Ordering::Relaxed) }
+
 pub fn note_turn() {
+    ANSWERED.store(false, Ordering::Relaxed);
     TURNS_SEEN.fetch_add(1, Ordering::Relaxed);
 }
 
@@ -513,6 +518,7 @@ impl Renderer {
     }
 
     pub fn complete(&mut self) {
+        ANSWERED.store(true, Ordering::Relaxed);
         self.flush();
         self.text_block_open = false;
         self.drop_calls();

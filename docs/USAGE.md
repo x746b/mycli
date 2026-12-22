@@ -524,8 +524,8 @@ request settings, so compare controls in a fresh conversation.
 | `Ctrl+T` | Browse full tool output; queues the viewer while a turn runs |
 | `Ctrl+C` | Interrupt the current turn (twice in quick succession to force exit) |
 | `Ctrl+D` | Exit |
-| `Tab` | Accept the predicted word, or complete a command |
-| `→` | At the end of the line: accept the predicted word |
+| `Tab` | Take the predicted word or the suggested prompt, or complete a command |
+| `→` | At the end of the line: the same as Tab for predictions and suggestions |
 | `←` `→` / `Tab` | Move between options in an approval dialog |
 | `Enter` / `Esc` | Confirm / deny an approval dialog |
 
@@ -627,6 +627,17 @@ with the prompts in your history file, and nothing new is stored. A word that is
 common English is offered once you have used it twice. Paths, commands and numbers are
 left alone. Switch it off in `/settings`, with `/set predictions off`, or with
 `predictions = false` in config.toml. It is also off when `NO_COLOR` is set.
+
+### Next prompt
+
+After an answer, mycli may suggest in grey what you could ask next. Tab or → puts it on
+the input line, where you can still change it; it is never sent by itself. Start typing
+to ignore it.
+
+This is one more short request to the current model, with your conversation and one
+question that is not kept. `suggestions = "auto"` therefore makes it for local models
+only. With `"on"` cloud models are asked too, which costs a little each time; `"off"`
+never asks. Change it in `/settings` or with `/set suggestions auto|on|off`.
 
 ### To-do list
 

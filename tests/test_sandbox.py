@@ -59,6 +59,7 @@ def main():
         (home / '.ssh/id').write_text('SSH-SECRET')
         (project / 'a.txt').write_text('project file')
         (root / 'xdg/mycli/config.toml').write_text(f'''model="mock-model"
+suggestions="off"
 base_url="http://127.0.0.1:{server.server_port}/v1"
 api_key="x"
 context_window=40960

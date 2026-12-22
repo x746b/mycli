@@ -42,6 +42,7 @@ api_key = "TEST-SECRET"
 context_window = 32768
 max_tokens = 2048
 tool_tier = "simple"
+suggestions = "off"
 
 [local.big]
 model = "big-model"

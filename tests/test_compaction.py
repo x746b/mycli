@@ -68,6 +68,7 @@ def main():
             home = root / 'home'
             home.mkdir()
             (config / 'config.toml').write_text(f'''model="{MODEL}"
+suggestions="off"
 base_url="http://127.0.0.1:{server.server_port}/v1"
 max_tokens=512
 tool_tier="simple"

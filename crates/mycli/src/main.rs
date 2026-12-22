@@ -23,6 +23,7 @@ mod sandbox;
 mod render;
 mod repl;
 mod settings;
+mod suggest;
 mod status;
 mod skills;
 mod sessions;

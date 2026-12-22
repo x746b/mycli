@@ -337,7 +337,14 @@ impl Hinter for MyHelper {
     fn hint(&self, line: &str, pos: usize, _: &rustyline::Context<'_>) -> Option<String> {
         // With a prediction on screen, inserting a letter skips `highlight_char`.
         crate::transcript::prompt_edited(line, pos);
-        let hint = (PREDICTING.load(Ordering::Relaxed) && pos == line.len()).then(|| crate::predict::complete(line)).flatten();
+        let hint = if !PREDICTING.load(Ordering::Relaxed) || pos < line.len() {
+            None
+        } else if line.is_empty() {
+            crate::suggest::current().map(|text| ui::truncate(&text, ui::term_width().saturating_sub(4)))
+        } else {
+            crate::suggest::cancel();
+            crate::predict::complete(line)
+        };
         crate::transcript::prompt_hinted(hint.as_deref().unwrap_or(""));
         hint
     }
@@ -345,11 +352,14 @@ impl Hinter for MyHelper {
 /// Whether the line being read is a prompt for the model, not a name or a Y/n.
 static PREDICTING: AtomicBool = AtomicBool::new(false);
 
-/// Tab and → take the predicted word, with the space after it. Without a
-/// prediction they do what they always do.
+/// Tab and → take the predicted word, with the space after it, or on an empty
+/// line the suggested prompt. Without either they do what they always do.
 struct AcceptWord;
 impl ConditionalEventHandler for AcceptWord {
     fn handle(&self, _evt: &rustyline::Event, _n: rustyline::RepeatCount, _positive: bool, ctx: &rustyline::EventContext<'_>) -> Option<Cmd> {
+        if ctx.line().is_empty() && PREDICTING.load(Ordering::Relaxed) {
+            return crate::suggest::current().map(|text| Cmd::Insert(1, text));
+        }
         let hint = ctx.hint_text().filter(|hint| !hint.is_empty() && ctx.pos() == ctx.line().len())?;
         Some(Cmd::Insert(1, format!("{hint} ")))
     }
@@ -377,7 +387,7 @@ impl Highlighter for MyHelper {
         // Moving away from the end takes the prediction off the screen.
         let leaving = matches!(kind, rustyline::highlight::CmdKind::MoveCursor) && pos < line.len();
         if leaving { crate::transcript::prompt_hinted(""); }
-        leaving && PREDICTING.load(Ordering::Relaxed)
+        crate::transcript::take_suggested() || leaving && PREDICTING.load(Ordering::Relaxed)
     }
 }
 impl Validator for MyHelper {}
@@ -1823,6 +1833,7 @@ async fn rebuild_agent(
             }
             *agent = new_agent;
             render::forget_model_observations();
+            crate::suggest::forget();
             crate::transcript::todos(Vec::new());
             *current_model = resolved.clone();
             *is_first = true;
@@ -2200,7 +2211,7 @@ pub async fn run(cli: Cli, config: Config) -> anyhow::Result<()> {
         } else {
             read_line(&mut editor, &prompt_line(), &pending, true)
         };
-        if !from_menu { prompt_close(); }
+        if !from_menu { prompt_close(); crate::suggest::cancel(); }
         let mut input = match read {
             Ok(line) => line.trim().to_string(),
             Err(ReadlineError::Eof) | Err(ReadlineError::Interrupted) => break,
@@ -2318,6 +2329,7 @@ pub async fn run(cli: Cli, config: Config) -> anyhow::Result<()> {
                         is_first = agent.messages().is_empty();
                         render::forget_model_observations();
                         crate::transcript::todos(Vec::new());
+                        crate::suggest::forget();
                         status::set_reasoning(config.reasoning_effort.as_deref(), !is_local_provider(&config) || !config.reasoning_choices(&current_model).is_empty() || config.reasoning_effort.is_some());
                         render::set_thinking_visible(config.show_thinking);
                         status::reset_tokens(); status::update_usage(&agent.usage());
@@ -2606,6 +2618,7 @@ pub async fn run(cli: Cli, config: Config) -> anyhow::Result<()> {
             continue;
         }
 
+        crate::suggest::forget();
         let turn_cancel = arm_turn_cancel();
         agent.set_cancel_token(turn_cancel.clone());
         running.store(true, Ordering::Relaxed);
@@ -2621,8 +2634,14 @@ pub async fn run(cli: Cli, config: Config) -> anyhow::Result<()> {
         }
         running.store(false, Ordering::Relaxed);
         session.sync(&agent, &config, &current_model)?;
+        if config.suggests() && crate::transcript::interactive() && !turn_cancel.is_cancelled() && render::answered() {
+            // Thinking about it would take longer than typing.
+            let via_effort = config.thinking_via_effort(&current_model);
+            crate::suggest::ask(&agent, (via_effort.then(|| "off".into()), (!via_effort && is_local_provider(&config)).then_some(false)));
+        }
     }
 
+    crate::suggest::forget();
     crate::transcript::stop();
     status::teardown();
 

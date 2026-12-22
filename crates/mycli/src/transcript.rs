@@ -43,6 +43,8 @@ struct Prompt {
     thread: usize,
     /// Blank rows above the frame, which are not part of the transcript.
     pad: usize,
+    /// Reads a prompt for the model, not a name or a Y/n.
+    main: bool,
 }
 
 impl Prompt {
@@ -51,8 +53,10 @@ impl Prompt {
     fn text(&self, cols: usize) -> String {
         let before = format!("{}{}", crate::ui::strip_ansi(&self.prompt), &self.line[..self.pos]);
         let cursor = place(&before, (0, 0), cols);
-        let end = place(&format!("{}{}", &self.line[self.pos..], self.hint), cursor, cols);
-        let hint = if self.hint.is_empty() { String::new() } else { format!("{DIM}{}{RESET}", self.hint) };
+        // On an empty line the editor may not know about it, so it must not wrap.
+        let hint = if self.line.is_empty() { crate::ui::truncate(&self.hint, cols.saturating_sub(4)) } else { self.hint.clone() };
+        let end = place(&format!("{}{hint}", &self.line[self.pos..]), cursor, cols);
+        let hint = if hint.is_empty() { hint } else { format!("{DIM}{hint}{RESET}") };
         let mut out = format!("{}{}{hint}", self.prompt, self.line);
         // A full last row: the terminal has not wrapped yet, the editor has.
         if end.1 == 0 && end.0 > 0 && (!self.line.ends_with('\n') || !self.hint.is_empty()) { out.push('\n'); }
@@ -414,6 +418,9 @@ impl Drop for Working {
     }
 }
 
+/// An interactive session on a terminal.
+pub fn interactive() -> bool { TRANSCRIPT.lock().on }
+
 pub fn working() -> bool {
     TRANSCRIPT.lock().live.is_some()
 }
@@ -510,6 +517,7 @@ pub fn prompt_opened(prompt: &str, frame: Option<Block>) {
     let thread = nix::sys::pthread::pthread_self() as usize;
     let mut t = TRANSCRIPT.lock();
     let mut pad = 0;
+    let main = frame.is_some();
     if let Some(block) = frame {
         let drawn = block.draw();
         let rows = place(&crate::ui::strip_ansi(&drawn), (0, 0), size().0.into()).0 + 1;
@@ -517,7 +525,7 @@ pub fn prompt_opened(prompt: &str, frame: Option<Block>) {
         write(&mut io::stdout(), &format!("{}{drawn}", "\n".repeat(pad)));
         t.push(block, drawn);
     }
-    t.prompt = Some(Prompt { prompt: prompt.into(), line: String::new(), pos: 0, hint: String::new(), thread, pad });
+    t.prompt = Some(Prompt { prompt: prompt.into(), line: String::new(), pos: 0, hint: String::new(), thread, pad, main });
 }
 
 /// The line or its cursor changed.
@@ -532,6 +540,25 @@ pub fn prompt_edited(line: &str, pos: usize) {
 /// The grey text after the line changed.
 pub fn prompt_hinted(hint: &str) {
     if let Some(prompt) = TRANSCRIPT.lock().prompt.as_mut() { prompt.hint = hint.into(); }
+}
+
+/// Whether a suggestion was drawn behind the editor's back. It then has to draw
+/// its whole line at the next change, which removes the suggestion.
+static SUGGESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn take_suggested() -> bool { SUGGESTED.swap(false, std::sync::atomic::Ordering::Relaxed) }
+
+/// Show `text` on the input line, if it is still empty.
+pub fn suggested(text: &str) {
+    let mut t = TRANSCRIPT.lock();
+    let resized = t.resized();
+    let holds = t.holds;
+    let Some(prompt) = t.prompt.as_mut().filter(|prompt| prompt.main && prompt.line.is_empty()) else { return };
+    prompt.hint = text.into();
+    // Otherwise the coming redraw shows it.
+    if holds > 0 || resized { return; }
+    let drawn = prompt.text(size().0.into());
+    SUGGESTED.store(true, std::sync::atomic::Ordering::Relaxed);
+    write(&mut io::stdout(), &format!("\r\x1b[K{drawn}"));
 }
 
 /// The line editor is done and left `text` on screen.
@@ -635,7 +662,7 @@ mod tests {
 
     #[test]
     fn the_input_line_is_drawn_with_the_cursor_in_place() {
-        let prompt = |line: &str, pos| Prompt { prompt: "\x1b[36m›\x1b[0m ".into(), line: line.into(), pos, hint: String::new(), thread: 0, pad: 0 };
+        let prompt = |line: &str, pos| Prompt { prompt: "\x1b[36m›\x1b[0m ".into(), line: line.into(), pos, hint: String::new(), thread: 0, pad: 0, main: true };
         assert!(prompt("abc", 3).text(10).ends_with("abc\r\x1b[5C"));
         assert!(prompt("abc", 0).text(10).ends_with("abc\r\x1b[2C"));
         // Two columns of prompt: the line fills row 0 and ends on row 1.

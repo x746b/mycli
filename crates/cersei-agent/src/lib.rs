@@ -64,7 +64,7 @@ pub struct ToolCallRecord {
 
 #[allow(dead_code)]
 pub struct Agent {
-    provider: Box<dyn Provider>,
+    provider: Arc<dyn Provider>,
     tools: Vec<Box<dyn Tool>>,
     system_prompt: Option<String>,
     append_system_prompt: Option<String>,
@@ -116,6 +116,33 @@ impl Agent {
         if let Some(value) = self.thinking_budget { options.set("thinking_budget", value); }
         if let Some(value) = self.thinking_enabled { options.set("thinking", value); }
         options
+    }
+
+    /// Ask the model something about the conversation without adding to it. The
+    /// request starts like the next turn would, so a server can reuse its cache.
+    /// `reasoning` replaces the effort and the thinking switch. Independent of
+    /// the agent's lifetime; dropping the future ends the request.
+    pub fn aside(&self, question: &str, max_tokens: u32, reasoning: (Option<String>, Option<bool>))
+        -> impl std::future::Future<Output = Result<String>> + Send + 'static {
+        let mut messages = self.messages();
+        runner::apply_tool_result_budget(&mut messages, self.tool_result_budget);
+        messages.push(Message::user(question));
+        let mut options = self.generation_options();
+        if let Some(effort) = reasoning.0 { options.set("reasoning_effort", effort); }
+        if let Some(on) = reasoning.1 { options.set("thinking", on); }
+        let request = cersei_provider::CompletionRequest {
+            model: self.model.clone().unwrap_or_default(), messages, system: self.system_prompt.clone(),
+            tools: self.tools.iter().map(|t| t.to_definition()).collect(),
+            max_tokens, temperature: self.temperature, stop_sequences: Vec::new(), options,
+        };
+        let size = runner::input_size(&request.messages, &request.tools, request.system.as_deref()) as u64;
+        let (provider, usage, room) = (self.provider.clone(), self.cumulative_usage.clone(), self.context_window);
+        async move {
+            if size / 3 + u64::from(max_tokens) > room { return Err(CerseiError::Config("no room for a side request".into())); }
+            let response = provider.complete_blocking(request).await?;
+            usage.lock().merge(&response.usage);
+            Ok(response.message.get_all_text())
+        }
     }
 
     pub fn auto_compaction_paused(&self) -> bool {
@@ -586,7 +613,7 @@ impl AgentBuilder {
         });
 
         Ok(Agent {
-            provider,
+            provider: provider.into(),
             tools: self.tools,
             system_prompt: self.system_prompt,
             append_system_prompt: self.append_system_prompt,

@@ -83,6 +83,7 @@ def main():
             home = root / 'home'
             home.mkdir()
             (config / 'config.toml').write_text(f'''model="mock-model"
+suggestions="off"
 base_url="http://127.0.0.1:{server.server_port}/v1"
 api_key="TEST-KEY-NOT-FOR-SESSION-FILES"
 context_window=32768

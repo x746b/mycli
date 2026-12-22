@@ -156,7 +156,7 @@ Both show grey text after the cursor. Tab or → accepts it, typing on ignores i
   nothing new. A list like omp's adds 2.6 MB to the binary, which the
   user accepts for the comfort. Watch the memory (omp's model takes about 50 MB)
   and use word data with a clear licence.
-- **Next prompt suggestion** when a turn ends. This is an extra request to the
+- **Next prompt suggestion** when a turn ends. Done. This is an extra request to the
   current model, which writes the user's likely next message. On by default for
   local models. Off for cloud providers, where every suggestion costs money. It
   is cancelled as soon as the user types.

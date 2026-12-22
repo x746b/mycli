@@ -25,6 +25,8 @@ api_key = "omlx-xxxxxxxxxxxxxxxxxxxx"
 # show_thinking = true    # stream model reasoning; Ctrl+O opens or folds it
 # todos = true            # let the model show a to-do list (medium and full tools)
 # predictions = true      # predict the word being typed; local, Tab accepts it
+# suggestions = "auto"    # suggest the next prompt after an answer: auto | on | off;
+#                         # auto = local models only, as it is one more request
 # temperature = 0.6       # omitted = server default
 # top_p = 0.95            # optional nucleus sampling cutoff, 0..1
 # min_p = 0.05            # optional minimum relative probability, 0..1
