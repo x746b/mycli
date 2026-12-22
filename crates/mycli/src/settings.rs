@@ -74,6 +74,7 @@ fn build(facts: &Facts) -> Menu {
     let assistant = vec![
         Item::new("persona", "Persona", "The role in the system prompt. Edit the texts in system-prompts.toml. redteam and blueteam also adjust the sandbox.", Value::choice(personas, &config.persona)).resets(),
         Item::new("tools", "Tools", "simple: Read, Write, Bash · medium: + Edit, Glob, Grep, background commands · full: + WebFetch, skills, MCP", Value::choice(pairs([("simple", "simple"), ("medium", "medium"), ("full", "full")]), config::resolve_tool_tier(config))).resets(),
+        Item::new("todos", "To-do list", "Let the model show its plan for longer work. Not used with simple tools.", Value::Toggle(config.todos)),
     ];
     let network = match config.sandbox.network { None => "auto", Some(true) => "on", Some(false) => "off" };
     let sandbox = vec![
@@ -134,7 +135,7 @@ fn commands(menu: &Menu, saving: bool, config: &Config) -> Vec<String> {
             "allow" => format!("/sandbox allow {value}"),
             "audit" if value == "off" => "/audit off".into(),
             "audit" => format!("/audit on {value}"),
-            id @ ("max_turns" | "max_tokens" | "web_search" | "network") => format!("/set {id} {value}"),
+            id @ ("max_turns" | "max_tokens" | "web_search" | "todos" | "network") => format!("/set {id} {value}"),
             id if id.starts_with("mcp:") => format!("/set {id} {value}"),
             _ => return None,
         })
@@ -170,11 +171,12 @@ pub fn set(config: &mut Config, args: &str) -> Result<()> {
         "max_turns" => config.max_turns = number(1, 1000)?,
         "max_tokens" => config.max_tokens = number(256, 1_000_000)?,
         "web_search" => config.web_search = switch()?,
+        "todos" => config.todos = switch()?,
         "network" => config.sandbox.network = if value == "auto" { None } else { Some(switch()?) },
         "audit_start" | "links" => bail!("{} is read when mycli starts. Choose \"Apply and save\" in /settings to change it.", if name == "links" { "Clickable paths" } else { "Recording in every session" }),
         _ => {
             let Some(server) = name.strip_prefix("mcp:") else {
-                bail!("Usage: /set max_turns|max_tokens <number> · /set web_search on|off · /set network auto|on|off · /set mcp:<server> on|off");
+                bail!("Usage: /set max_turns|max_tokens <number> · /set web_search|todos on|off · /set network auto|on|off · /set mcp:<server> on|off");
             };
             let on = switch()?;
             match config.mcp_servers.get_mut(server) {
@@ -266,6 +268,7 @@ fn edit(document: &mut DocumentMut, menu: &Menu, config: &Config, only_default: 
             "max_turns" => ("max_turns", text.parse::<i64>()?.into()),
             "max_tokens" => ("max_tokens", text.parse::<i64>()?.into()),
             "web_search" => ("web_search", on.into()),
+            "todos" => ("todos", on.into()),
             _ => continue,
         };
         match profile {
@@ -458,8 +461,8 @@ args = ["--token", "SECRET-ARG"]
     #[test]
     fn set_validates() {
         let mut c = config();
-        for good in ["max_turns 50", "web_search off", "network off", "network auto", "mcp:vault off"] { set(&mut c, good).unwrap(); }
-        assert!(c.max_turns == 50 && !c.web_search && c.sandbox.network.is_none() && !c.mcp_servers["vault"].enabled);
+        for good in ["max_turns 50", "web_search off", "todos off", "network off", "network auto", "mcp:vault off"] { set(&mut c, good).unwrap(); }
+        assert!(c.max_turns == 50 && !c.web_search && !c.todos && c.sandbox.network.is_none() && !c.mcp_servers["vault"].enabled);
         for bad in ["", "max_turns", "max_turns 0", "web_search maybe", "mcp:none on", "api_key x"] { assert!(set(&mut c, bad).is_err(), "{bad}"); }
     }
 }

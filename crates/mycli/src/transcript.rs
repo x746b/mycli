@@ -16,7 +16,7 @@
 //! generated, a clock, and the input line. It is repainted in place. Finished
 //! output is printed above it and then belongs to the terminal's scrollback.
 
-use crate::blocks::Block;
+use crate::blocks::{Block, Todo};
 use crate::status;
 use parking_lot::Mutex;
 use crate::ui::{DIM, RESET};
@@ -95,8 +95,10 @@ struct Live {
     since: Instant,
     /// What is being generated.
     block: Option<Block>,
-    /// A question to the user, instead of the clock.
+    /// A question to the user, instead of the clock, and what it is about,
+    /// which hides `block` meanwhile.
     dialog: Option<Block>,
+    about: Option<Block>,
     /// Typed ahead for the next prompt.
     typed: String,
     /// The rows on screen, and the clock they show.
@@ -120,13 +122,14 @@ struct Transcript {
     /// Blank rows left below the cursor when the live part went away, down to
     /// where its input line was. The next input line goes to the same row.
     spare: usize,
+    todos: Vec<Todo>,
     prompt: Option<Prompt>,
     next_id: u64,
 }
 
 static TRANSCRIPT: Mutex<Transcript> = Mutex::new(Transcript {
     on: false, items: VecDeque::new(), bytes: 0, dropped: false, line: String::new(), live: None,
-    size: (0, 0), holds: 0, spare: 0, prompt: None, next_id: 0,
+    size: (0, 0), holds: 0, spare: 0, todos: Vec::new(), prompt: None, next_id: 0,
 });
 
 /// Some terminals do not report a size, or report zero.
@@ -220,15 +223,24 @@ impl Transcript {
         match &live.dialog {
             Some(dialog) => dock.extend(dialog.draw().trim_end_matches('\n').split('\n').map(String::from)),
             None => {
+                let done = self.todos.iter().filter(|todo| todo.done()).count();
+                let mut clock = format!("working · {}", crate::ui::duration(live.since.elapsed().as_secs()));
+                if done < self.todos.len() {
+                    // Dropped first when there is little room.
+                    dock.push(String::new());
+                    dock.extend(crate::blocks::todo_rows(&self.todos));
+                    clock.push_str(&format!(" · {done} of {} done", self.todos.len()));
+                }
                 dock.push(String::new());
-                dock.push(format!("  {DIM}working · {}{RESET}", crate::ui::duration(live.since.elapsed().as_secs())));
+                dock.push(format!("  {DIM}{clock}{RESET}"));
             }
         }
         dock.push(format!("{DIM}{}{RESET}", "─".repeat(crate::ui::text_width())));
         dock.push(format!("{}{}", crate::ui::PROMPT, last_columns(&live.typed, cols.saturating_sub(4))));
         fit_dock(&mut dock, live.dialog.is_some(), room);
 
-        let drawn = live.block.as_ref().map(|block| block.draw().replace("\r\n", "\n")).unwrap_or_default();
+        let block = if live.dialog.is_some() { &live.about } else { &live.block };
+        let drawn = block.as_ref().map(|block| block.draw().replace("\r\n", "\n")).unwrap_or_default();
         let mut out: Vec<String> = Vec::new();
         if !unfinished.is_empty() { out.push(unfinished.to_string()); }
         out.extend(drawn.trim_end_matches('\n').split('\n').filter(|_| !drawn.is_empty()).map(String::from));
@@ -383,7 +395,7 @@ pub struct Working(());
 pub fn work() -> Option<Working> {
     let mut t = TRANSCRIPT.lock();
     if !t.on { return None; }
-    t.live = Some(Live { since: Instant::now(), block: None, dialog: None, typed: String::new(), painted: Vec::new(), clock: u64::MAX, changed: true });
+    t.live = Some(Live { since: Instant::now(), block: None, dialog: None, about: None, typed: String::new(), painted: Vec::new(), clock: u64::MAX, changed: true });
     let text = t.emit("");
     write(&mut io::stdout(), &text);
     Some(Working(()))
@@ -436,11 +448,24 @@ pub fn fits(block: &Block) -> bool {
 pub fn dialog(about: Option<Block>, block: Option<Block>) {
     let mut t = TRANSCRIPT.lock();
     let Some(live) = &mut t.live else { return };
-    if about.is_some() || block.is_none() { live.block = about; }
+    if block.is_none() {
+        // The call runs from now on, not since it was asked about.
+        if let Some(Block::Calls(calls)) = &mut live.block {
+            for call in calls { if let Some(since) = &mut call.since { *since = Instant::now(); } }
+        }
+    }
+    live.about = about;
     live.dialog = block;
     live.changed = true;
     let text = t.paint();
     write(&mut io::stdout(), &text);
+}
+
+/// The model's new to-do list.
+pub fn todos(todos: Vec<Todo>) {
+    let mut t = TRANSCRIPT.lock();
+    t.todos = todos;
+    if let Some(live) = &mut t.live { live.changed = true; }
 }
 
 /// Show the text typed for the next prompt.
@@ -582,7 +607,7 @@ mod tests {
 
     fn transcript() -> Transcript {
         Transcript { on: true, items: VecDeque::new(), bytes: 0, dropped: false, line: String::new(), live: None,
-            size: (0, 0), holds: 0, spare: 0, prompt: None, next_id: 0 }
+            size: (0, 0), holds: 0, spare: 0, todos: Vec::new(), prompt: None, next_id: 0 }
     }
 
     #[test]
@@ -613,7 +638,7 @@ mod tests {
     #[test]
     fn live_rows_keep_the_input_line_last_and_do_not_jump() {
         let mut t = transcript();
-        t.live = Some(Live { since: Instant::now(), block: Some(Block::Text("a\nb\nc\n".into())), dialog: None,
+        t.live = Some(Live { since: Instant::now(), block: Some(Block::Text("a\nb\nc\n".into())), dialog: None, about: None,
             typed: "next".into(), painted: Vec::new(), clock: 0, changed: true });
         let rows = |t: &Transcript, height| t.live_rows("", height).iter().map(|row| crate::ui::strip_ansi(row)).collect::<Vec<_>>();
         let first = rows(&t, 0);

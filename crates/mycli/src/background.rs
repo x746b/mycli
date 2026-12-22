@@ -555,6 +555,37 @@ async fn execute(manager: &Manager, action: Action, input: Value, ctx: &ToolCont
     }
 }
 
+/// A job, or the list of jobs, as a person wants to read it: a headline and
+/// some lines. None when `result` is something else.
+pub fn summary(result: &str) -> Option<(String, Vec<String>)> {
+    if !result.starts_with(['{', '[']) { return None; }
+    let state = |job: &Value| -> Option<String> {
+        let state = job["status"].as_str()?.replace('_', " ");
+        let secs = crate::ui::duration(job["health"]["elapsed_seconds"].as_u64()?);
+        Some(match job["exit_code"].as_i64() {
+            Some(code) if code != 0 => format!("{state}, exit code {code} · {secs}"),
+            _ => format!("{state} · {secs}"),
+        })
+    };
+    let label = |job: &Value| job["description"].as_str().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ");
+    match serde_json::from_str(result).ok()? {
+        Value::Array(jobs) if jobs.is_empty() => Some(("no background jobs".into(), Vec::new())),
+        Value::Array(jobs) => {
+            let lines = jobs.iter().map(|job| Some(format!("{} · {}", label(job), state(job)?))).collect::<Option<Vec<_>>>()?;
+            Some((format!("{} background job{}", lines.len(), if lines.len() == 1 { "" } else { "s" }), lines))
+        }
+        job => {
+            let mut lines = Vec::new();
+            if !label(&job).is_empty() { lines.push(label(&job)); }
+            if let Some(error) = job["error"].as_str() { lines.push(error.into()); }
+            for stream in ["stdout", "stderr"] {
+                lines.extend(job[stream].as_str().unwrap_or("").lines().map(crate::output_view::safe_text));
+            }
+            Some((format!("background job {}", state(&job)?), lines))
+        }
+    }
+}
+
 pub async fn slash(session: &str, args: &str) -> Result<String, String> {
     let parts: Vec<_> = args.split_whitespace().collect();
     let value = match parts.as_slice() {
@@ -599,6 +630,16 @@ mod tests {
         let ctx = ToolContext { working_dir: dir.path().to_owned(), ..context() };
         (dir, ctx)
     }
+    #[test]
+    fn job_results_are_summarized_for_people() {
+        let job = json!({ "status": "running", "description": "port\nscan", "exit_code": null, "error": null, "stdout": "a\nb\u{1b}[31m\n", "health": { "elapsed_seconds": 65 } });
+        assert_eq!(summary(&job.to_string()), Some(("background job running · 1m 05s".into(), vec!["port scan".into(), "a".into(), "b".into()])));
+        let failed = json!([{ "status": "failed", "description": "x", "exit_code": 7, "health": { "elapsed_seconds": 2 } }]);
+        assert_eq!(summary(&failed.to_string()), Some(("1 background job".into(), vec!["x · failed, exit code 7 · 2s".into()])));
+        assert_eq!(summary("[]").unwrap().0, "no background jobs");
+        for other in ["plain text", "{\"a\": 1}", "[1, 2]", "{broken", "[{\"status\": \"ok\"}]"] { assert_eq!(summary(other), None, "{other}"); }
+    }
+
     #[tokio::test]
     async fn bash_fast_completion_preserves_ordinary_results_and_exit_codes() {
         let manager = Manager::default();

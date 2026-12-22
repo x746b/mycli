@@ -16,6 +16,8 @@ One native Rust binary for Linux and macOS. Cloud models work too.
   forgive common mistakes, and reasoning levels read from each model's own template.
 - **Everything in one menu.** `/settings` works with mouse or keyboard, for this session or
   saved to your config. [More](docs/USAGE.md#settings-menu)
+- **Live.** Code, tables and files appear while the model writes them, thinking folds to one
+  line, and longer work comes with a to-do list. [More](docs/USAGE.md#live-output)
 - **Clickable paths.** Files open in your editor at the right line, Markdown opens rendered.
   [More](docs/USAGE.md#clickable-file-links)
 - **Personas you can edit**, including `redteam` and `blueteam`, as plain TOML.

@@ -22,7 +22,8 @@ api_key = "omlx-xxxxxxxxxxxxxxxxxxxx"
 # persona = "code"        # any persona in system-prompts.toml; neutral is empty
 # cost_limit = 0.0        # USD per session, 0 = unlimited
 # context_window = 0      # tokens; 0 = ask the server, else guess from the model name
-# show_thinking = true    # stream model reasoning; Ctrl+O toggles at runtime
+# show_thinking = true    # stream model reasoning; Ctrl+O opens or folds it
+# todos = true            # let the model show a to-do list (medium and full tools)
 # temperature = 0.6       # omitted = server default
 # top_p = 0.95            # optional nucleus sampling cutoff, 0..1
 # min_p = 0.05            # optional minimum relative probability, 0..1

@@ -517,10 +517,10 @@ request settings, so compare controls in a fresh conversation.
 
 | Key | Action |
 |-----|--------|
-| `Ctrl+U` | Clear the entire current input, including multiline pastes, from any cursor position |
+| `Ctrl+U` | Clear the entire current input, including multiline pastes, from any cursor position; also text typed while the model works |
 | `Ctrl+Y` | Restore the text cleared with Ctrl+U |
 | `Esc` | Interrupt the running turn, at any point during generation |
-| `Ctrl+O` | Show/hide reasoning **display** (works at the prompt *and* mid-turn) |
+| `Ctrl+O` | Open or fold the reasoning in the whole conversation (works at the prompt *and* mid-turn) |
 | `Ctrl+T` | Browse full tool output; queues the viewer while a turn runs |
 | `Ctrl+C` | Interrupt the current turn (twice in quick succession to force exit) |
 | `Ctrl+D` | Exit |
@@ -538,8 +538,8 @@ operation may finish before the server becomes idle. The correction starts
 a new request with the conversation so far. The interrupted response is not
 added to model history, and actions from earlier tool calls are not undone.
 This cancels generation entirely; it does not force the current response to
-finish its reasoning and immediately produce an answer. Ctrl+O only toggles
-the reasoning display.
+finish its reasoning and immediately produce an answer. Ctrl+O only opens or
+folds the reasoning.
 
 ---
 
@@ -550,7 +550,7 @@ Designed to match tool complexity to model capability:
 | Tier | Tools | Best for |
 |------|-------|----------|
 | **simple** | Read, Write, Bash | small models — minimal surface, hard to mess up |
-| **medium** | + Edit, Glob, Grep, WebSearch, BackgroundStart/List/Output/Stop | 24B+ models — structured tools, edit tolerance helps |
+| **medium** | + Edit, Glob, Grep, WebSearch, TodoWrite, BackgroundStart/List/Output/Stop | 24B+ models — structured tools, edit tolerance helps |
 | **full** | + WebFetch, Skill, MCP tools | bigger local and cloud models — full power |
 
 **Auto-detection:** local providers default to `medium`; cloud providers default to `full`.
@@ -607,6 +607,22 @@ or agent rebuilding keeps the previous active prompts. Existing persona wording 
 preserved; see [the modernization proposal](persona-modernization.md) for an
 optional replacement catalog and evaluation plan.
 
+### Live output
+
+Everything appears while the model generates it: code line by line, tables row by
+row, and files as they are written, with line numbers. The rows at the bottom show
+how long the model has been working and what you type for the next prompt.
+
+Some servers, oMLX 0.8 among them, send a tool call only when it is complete. A file
+then appears in one piece, and until then only the clock runs.
+
+### To-do list
+
+For work with four or more steps the model can show a to-do list above the input
+line and update it as it goes. It is offered with medium and full tools, never with
+simple ones. Switch it off in `/settings`, with `/set todos off`, or with
+`todos = false` in config.toml.
+
 ### Reasoning
 
 Models that emit reasoning have it streamed inline, dimmed behind a gutter:
@@ -624,8 +640,9 @@ Reasoning effort and its display are separate controls:
   thinking flag, so this genuinely stops the model reasoning — saving the tokens
   and the latency, not just hiding the output. For cloud models this command
   changes display only; use **`/reasoning`** to select model-level effort.
-- **`Ctrl+O`** only shows or hides what arrives, collapsing it to a live counter
-  (`✻ Thinking… 412 chars · ctrl+o to show`). Works at the prompt or mid-turn.
+- **`Ctrl+O`** only changes what you see. The last lines of the reasoning are shown
+  while the model thinks; then it folds to `✻ Thought for 8s · ctrl+o to show`.
+  Ctrl+O opens or folds all of it, earlier blocks included.
 
 Not every model reasons. A successful request proves nothing — oMLX accepts the
 flag for a template that has none and ignores it — so mycli reports what it has

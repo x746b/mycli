@@ -244,6 +244,9 @@ pub struct Config {
     /// Whether this local server offers the oMLX web-search extension.
     #[serde(default = "default_true")]
     pub web_search: bool,
+    /// Offer the to-do list tool, except on the simple tier.
+    #[serde(default = "default_true")]
+    pub todos: bool,
     /// Active persona name from system-prompts.toml.
     #[serde(default = "default_persona")]
     pub persona: String,
@@ -364,6 +367,7 @@ impl Default for Config {
             min_p: None,
             thinking: None,
             web_search: true,
+            todos: true,
             persona: "code".into(),
             show_thinking: true,
             reasoning_effort: None,
@@ -970,6 +974,7 @@ fn merge(base: &mut Config, overlay: Config) {
     if overlay.persona != defaults.persona { base.persona = overlay.persona; }
     if !overlay.show_thinking { base.show_thinking = false; }
     if !overlay.web_search { base.web_search = false; }
+    if !overlay.todos { base.todos = false; }
     if overlay.temperature.is_some() { base.temperature = overlay.temperature; }
     if overlay.top_p.is_some() { base.top_p = overlay.top_p; }
     if overlay.min_p.is_some() { base.min_p = overlay.min_p; }

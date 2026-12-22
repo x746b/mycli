@@ -61,7 +61,7 @@ def main():
         (root / 'xdg/mycli/config.toml').write_text(f'''model="mock-model"
 base_url="http://127.0.0.1:{server.server_port}/v1"
 api_key="x"
-context_window=32768
+context_window=40960
 tool_tier="medium"
 web_search=false
 ''')

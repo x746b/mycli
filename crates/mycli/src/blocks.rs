@@ -36,12 +36,54 @@ pub enum Block {
     Thought { text: String, secs: u64 },
     /// Tool calls that have not finished: being written, waiting or running.
     Calls(Vec<Call>),
+    /// The to-do list as it was when a turn ended.
+    Todos(Vec<Todo>),
     /// Reasoning printed again on request.
     Recall(String),
     ToolCall { name: String, summary: String, path: Option<String>, input: Option<String> },
     ToolResult { head: String, lines: Vec<String>, more: usize, is_error: bool, whole: bool },
     Approval(PermissionRequest),
     Error(String),
+}
+
+/// An item of the model's to-do list.
+#[derive(Clone, PartialEq)]
+pub struct Todo {
+    pub text: String,
+    pub status: cersei_tools::todo_write::TodoStatus,
+}
+
+impl Todo {
+    pub fn done(&self) -> bool { self.status == cersei_tools::todo_write::TodoStatus::Completed }
+
+    /// The list in a `TodoWrite` call.
+    pub fn list(input: &Value) -> Vec<Todo> {
+        let Some(items) = input.get("todos").and_then(Value::as_array) else { return Vec::new() };
+        items.iter().filter_map(|item| Some(Todo {
+            text: crate::output_view::safe_text(item.get("content")?.as_str()?).split_whitespace().collect::<Vec<_>>().join(" "),
+            status: serde_json::from_value(item.get("status")?.clone()).ok()?,
+        })).collect()
+    }
+
+    fn row(&self) -> String {
+        use cersei_tools::todo_write::TodoStatus::*;
+        let text = ui::truncate(&self.text, ui::panel_width().saturating_sub(6));
+        match self.status {
+            Completed => format!("  {GREEN}✓{RESET} {DIM}{text}{RESET}"),
+            InProgress => format!("  {ACCENT}▸{RESET} {text}"),
+            Pending => format!("    {DIM}{text}{RESET}"),
+        }
+    }
+}
+
+/// Rows of the to-do list in the live part.
+const TODO_ROWS: usize = 5;
+
+/// The part of the list around the current item.
+pub fn todo_rows(todos: &[Todo]) -> Vec<String> {
+    let current = todos.iter().position(|todo| !todo.done()).unwrap_or(0);
+    let first = current.saturating_sub(1).min(todos.len().saturating_sub(TODO_ROWS));
+    todos.iter().skip(first).take(TODO_ROWS).map(Todo::row).collect()
 }
 
 /// A tool call in the live part.
@@ -78,6 +120,12 @@ impl Block {
 
     pub fn tool_result(name: &str, result: &str, is_error: bool, duration: Duration) -> Self {
         let whole = full_tool_output();
+        if let (false, false, Some((head, lines))) = (whole, is_error, crate::background::summary(result)) {
+            let more = lines.len().saturating_sub(RESULT_PREVIEW);
+            // The end of the output is what tells how a job is doing.
+            let lines = lines.into_iter().skip(more).map(|line| ui::truncate(&line, KEPT_COLUMNS)).collect();
+            return Block::ToolResult { head, lines, more, is_error, whole };
+        }
         let total = result.lines().count();
         let take = if whole { usize::MAX } else if is_error { ERROR_PREVIEW } else { RESULT_PREVIEW };
         let lines: Vec<String> = result.lines()
@@ -102,6 +150,7 @@ impl Block {
             | Block::Answer { text, .. } | Block::Code { text, .. } | Block::Thinking { text, .. }
             | Block::Reasoning { text, .. } | Block::Thought { text, .. } => text.len(),
             Block::Calls(calls) => calls.iter().map(|call| call.json.len()).sum(),
+            Block::Todos(todos) => todos.iter().map(|todo| todo.text.len()).sum(),
             Block::ToolCall { summary, input, .. } => summary.len() + input.as_ref().map_or(0, String::len),
             Block::ToolResult { lines, .. } => lines.iter().map(String::len).sum(),
             Block::Approval(request) => request.tool_input.to_string().len(),
@@ -138,6 +187,7 @@ impl Block {
                 }
             }
             Block::Calls(calls) => draw_calls(calls),
+            Block::Todos(todos) => format!("\n{}\n", todos.iter().map(Todo::row).collect::<Vec<_>>().join("\n")),
             Block::Recall(text) => {
                 let rows: String = ui::wrap(text, thinking_width()).iter().map(|line| format!("  {DIM}│ {line}{RESET}\n")).collect();
                 format!("\n  {DIM}{ITALIC}✻ Thinking (replay){RESET}\n{rows}")
@@ -351,6 +401,18 @@ mod tests {
         let rows = |width| ui::strip_ansi(&thinking_rows("\n\none two three\n\n\nfour\n\n", width));
         assert_eq!(rows(40), "  │ one two three\n  │\n  │ four\n");
         assert_eq!(rows(8), "  │ one two\n  │ three\n  │\n  │ four\n");
+    }
+
+    #[test]
+    fn the_todo_list_shows_the_part_that_matters() {
+        let todos = |done: usize| Todo::list(&serde_json::json!({ "todos": (0..9).map(|n| serde_json::json!({
+            "content": format!("step\n{n}"), "status": if n < done { "completed" } else if n == done { "in_progress" } else { "pending" } })).collect::<Vec<_>>() }));
+        let rows = |done| todo_rows(&todos(done)).iter().map(|row| ui::strip_ansi(row)).collect::<Vec<_>>();
+        assert_eq!(rows(0), ["  ▸ step 0", "    step 1", "    step 2", "    step 3", "    step 4"]);
+        assert_eq!(rows(4)[..2], ["  ✓ step 3", "  ▸ step 4"]);
+        assert_eq!(rows(8).last().unwrap(), "  ▸ step 8");
+        assert_eq!(rows(9).len(), 5);
+        assert!(Todo::list(&serde_json::json!({ "todos": "x" })).is_empty());
     }
 
     #[test]

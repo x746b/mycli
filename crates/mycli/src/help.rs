@@ -174,6 +174,7 @@ pub const GROUPS: &[Group] = &[
                 usage!("/set max_turns <n>", "Steps the model may take for one prompt"),
                 usage!("/set max_tokens <n>", "Tokens per answer"),
                 usage!("/set web_search on|off", "Offer the local server's web search"),
+                usage!("/set todos on|off", "Let the model show a to-do list (medium/full tiers)"),
                 usage!("/set network auto|on|off", "Network inside the sandbox"),
                 usage!("/set mcp:<server> on|off", "Load an MCP server (full tools only)"),
             ], notes: &[] },

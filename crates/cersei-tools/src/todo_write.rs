@@ -12,7 +12,7 @@ static TODO_REGISTRY: once_cell::sync::Lazy<
 pub struct TodoItem {
     pub content: String,
     pub status: TodoStatus,
-    #[serde(rename = "activeForm")]
+    #[serde(rename = "activeForm", default)]
     pub active_form: String,
 }
 
@@ -43,7 +43,7 @@ pub struct TodoWriteTool;
 impl Tool for TodoWriteTool {
     fn name(&self) -> &str { "TodoWrite" }
     fn description(&self) -> &str {
-        "Create and manage a structured task list. Tracks progress with pending/in_progress/completed states."
+        "Show the user a to-do list for work with three or more steps. Send the complete list on every call: one item in_progress at a time, and mark an item completed as soon as it is done. Do not use it for questions or simple requests."
     }
     fn permission_level(&self) -> PermissionLevel { PermissionLevel::None }
 
@@ -58,10 +58,9 @@ impl Tool for TodoWriteTool {
                         "type": "object",
                         "properties": {
                             "content": { "type": "string", "description": "Task description (imperative form)" },
-                            "status": { "type": "string", "enum": ["pending", "in_progress", "completed"] },
-                            "activeForm": { "type": "string", "description": "Present continuous form (e.g., 'Running tests')" }
+                            "status": { "type": "string", "enum": ["pending", "in_progress", "completed"] }
                         },
-                        "required": ["content", "status", "activeForm"]
+                        "required": ["content", "status"]
                     }
                 }
             },
@@ -80,25 +79,9 @@ impl Tool for TodoWriteTool {
 
         TODO_REGISTRY.insert(ctx.session_id.clone(), input.todos.clone());
 
-        let summary: Vec<String> = input
-            .todos
-            .iter()
-            .enumerate()
-            .map(|(i, t)| {
-                let icon = match t.status {
-                    TodoStatus::Completed => "[x]",
-                    TodoStatus::InProgress => "[>]",
-                    TodoStatus::Pending => "[ ]",
-                };
-                format!("{}. {} {}", i + 1, icon, t.content)
-            })
-            .collect();
-
-        ToolResult::success(format!(
-            "Todos updated ({} items):\n{}",
-            input.todos.len(),
-            summary.join("\n")
-        ))
+        // The model has just written the list; repeating it only costs context.
+        let done = input.todos.iter().filter(|t| t.status == TodoStatus::Completed).count();
+        ToolResult::success(format!("To-do list updated: {} items, {done} completed", input.todos.len()))
     }
 }
 

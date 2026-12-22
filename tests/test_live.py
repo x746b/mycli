@@ -41,7 +41,26 @@ class API(test_resize.API):
             self.server.at = name
             self.server.gate.acquire(timeout=20)
 
+        self.server.tools = [tool['function']['name'] for tool in body.get('tools', [])]
         last = body['messages'][-1]
+        asked = next(m['content'] for m in reversed(body['messages']) if m['role'] == 'user')
+        if 'PLAN' in str(asked):
+            step = sum(m['role'] == 'tool' for m in body['messages'][max(i for i, m in enumerate(body['messages']) if m['role'] == 'user'):])
+            calls = [('TodoWrite', {'todos': [{'content': f'step {n}', 'status': 'completed' if n < done else 'in_progress' if n == done else 'pending'}
+                                              for n in range(7)]}) for done in (0, 3)]
+            calls.append(('BackgroundList', {}))
+            if 'FINISH' in str(asked): calls = [('TodoWrite', {'todos': [{'content': 'only', 'status': 'completed'}]})]
+            if step:
+                gate(f'step {step}')
+            if step < len(calls):
+                name, arguments = calls[step]
+                send({'tool_calls': [{'index': 0, 'id': f'p{step}', 'type': 'function', 'function': {'name': name, 'arguments': json.dumps(arguments)}}]})
+                send({}, 'tool_calls')
+            else:
+                say('PLAN-END\n')
+                send({}, 'stop')
+            self.wfile.write(b'data: [DONE]\n\n')
+            return
         text = last['content'] if isinstance(last['content'], str) else json.dumps(last['content'])
         if last['role'] != 'user':
             say('TOOL-DONE\n')
@@ -259,7 +278,46 @@ def main():
             if show: print(f'━━━ interrupted\n{text.rstrip()}')
             assert 'writing' not in text and text.rstrip().split('\n')[-4].startswith(' ›'), text
             for _ in range(4): go()
+            time.sleep(.5)
+            while server.gate.acquire(blocking=False): pass
             print('PASS: interrupting a write leaves nothing behind')
+
+            assert 'TodoWrite' not in server.tools
+            enter('/tools medium')
+            wait_for(lambda: 'Tools: Medium' in screen(), 'medium tools')
+            enter('PLAN it')
+            text = at('step 1')
+            assert 'TodoWrite' in server.tools
+            assert re.search(r'  ▸ step 0\n    step 1\n    step 2\n    step 3\n    step 4\n\n  working · \d+s · 0 of 7 done', text), text
+            dock(text)
+            go()
+            text = at('step 2')
+            assert re.search(r'\n\n  ✓ step 2\n  ▸ step 3\n    step 4\n    step 5\n    step 6\n\n  working · \d+s · 3 of 7 done', text), text
+            assert 'TodoWrite' not in text
+            for size in (('60', '9'), ('100', '40')):
+                tm('resize-window', '-t', 'main', '-x', size[0], '-y', size[1])
+                time.sleep(.5)
+                assert ' ›' in screen(), screen()
+            go()
+            text = at('step 3')
+            assert '⎿ ✓ no background jobs' in text and '{' not in text, text
+            go()
+            wait_for(lambda: 'PLAN-END' in screen() and 'working · ' not in screen(), 'end of the plan')
+            text = screen()
+            if show: print(f'━━━ plan\n{text.rstrip()}')
+            assert text.count('✓ step 1') == 1 and text.count('step 6') == 1
+            enter('PLAN FINISH')
+            text = at('step 1')
+            assert ' done' not in text[text.rindex('PLAN FINISH'):], text
+            go()
+            wait_for(lambda: '✓ only' in screen() and 'working · ' not in screen(), 'finished list')
+            enter('/set todos off')
+            wait_for(lambda: 'todos off' in screen(), 'switch')
+            enter('CODE')
+            at('prose')
+            assert 'TodoWrite' not in server.tools and 'Edit' in server.tools
+            for _ in range(3): go()
+            print('PASS: the to-do list updates in place, ends in the conversation, and can be switched off')
         finally:
             subprocess.run(['tmux', '-S', socket, 'kill-server'], env=env, stderr=subprocess.DEVNULL)
 

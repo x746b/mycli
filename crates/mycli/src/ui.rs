@@ -339,6 +339,9 @@ pub fn tool_summary(name: &str, input: &serde_json::Value, max: usize) -> String
         }
         "Glob" | "glob" | "Grep" | "grep" => str_field(input, "pattern"),
         "WebFetch" | "web_fetch" => str_field(input, "url"),
+        "BackgroundList" => String::new(),
+        "BackgroundOutput" | "BackgroundStop" => format!("job {}", str_field(input, "id").chars().take(8).collect::<String>()),
+        "TodoWrite" => format!("{} items", input.get("todos").and_then(|t| t.as_array()).map_or(0, Vec::len)),
         _ => serde_json::to_string(input).unwrap_or_default(),
     };
     // Collapse newlines so a heredoc doesn't blow up the header line.

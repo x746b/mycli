@@ -5,7 +5,7 @@
 
 use crate::markdown;
 use crate::ui::{self, ACCENT, BOLD, DIM, ITALIC, RESET, YELLOW};
-use crate::blocks::{self, Block, Call};
+use crate::blocks::{self, Block, Call, Todo};
 use crate::transcript;
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -84,6 +84,8 @@ pub struct Renderer {
     code: Option<StreamedCode>,
     /// The header of the running call, until its result is known.
     pending: Option<Block>,
+    /// The to-do list of a running call, and the last one of this turn.
+    todos: Option<Vec<Todo>>,
     /// Tool calls that are written but not finished, in order.
     calls: Vec<Call>,
     /// When the current reasoning began.
@@ -110,6 +112,8 @@ pub struct Renderer {
     pub tool_start_seq: Option<&'static AtomicU64>,
 }
 
+const TODO_TOOL: &str = "TodoWrite";
+
 struct StreamedCode {
     item: u64,
     view: markdown::Code,
@@ -129,6 +133,7 @@ impl Renderer {
             last_thinking: String::new(),
             code: None,
             pending: None,
+            todos: None,
             calls: Vec::new(),
             think_since: std::time::Instant::now(),
             text_block_open: false,
@@ -372,6 +377,7 @@ impl Renderer {
     pub fn tool_input_start(&mut self, id: &str, name: &str) {
         if !transcript::working() || raw_mode() { return; }
         self.flush();
+        if name == TODO_TOOL { return; }
         self.calls.push(Call { id: id.into(), name: name.into(), json: String::new(), since: None });
         self.show_calls();
     }
@@ -398,8 +404,13 @@ impl Renderer {
         if let Some(seq) = self.tool_start_seq {
             seq.fetch_add(1, Ordering::SeqCst);
         }
-        self.await_permission_decision();
+        // With a live part the dialog has its own place and cannot collide.
+        if !transcript::working() { self.await_permission_decision(); }
         self.text_block_open = false;
+        if name == TODO_TOOL && transcript::working() {
+            self.todos = Some(Todo::list(input));
+            return;
+        }
         self.pending = Some(Block::tool_call(name, input));
         if transcript::working() {
             // One block for the whole call, printed when it is done.
@@ -414,6 +425,10 @@ impl Renderer {
 
     pub fn tool_end(&mut self, id: &str, name: &str, result: &str, is_error: bool, duration: Duration) {
         self.in_tool = false;
+        if name == TODO_TOOL && !is_error && transcript::working() {
+            // The list has its own place; the call itself is not worth a line.
+            return transcript::todos(self.todos.clone().unwrap_or_default());
+        }
         self.calls.retain(|call| call.id != id);
         self.show_calls();
         if let Some(call) = self.pending.take() { transcript::block(call); }
@@ -455,6 +470,11 @@ impl Renderer {
 
     /// After an interruption: what ran leaves its header, the rest is gone.
     fn drop_calls(&mut self) {
+        // Where the list stood goes into the conversation once per turn.
+        if let Some(todos) = self.todos.take().filter(|todos| !todos.is_empty()) {
+            if todos.iter().all(Todo::done) { transcript::todos(Vec::new()); }
+            transcript::block(Block::Todos(todos));
+        }
         self.calls.clear();
         self.in_tool = false;
         transcript::generating(None);

@@ -1,6 +1,6 @@
 # MyCLI 3.0.0: live, modern UI
 
-Status: agreed 2026-12-22, steps 1 to 4 done.
+Status: agreed 2026-12-22, steps 1 to 6 done.
 
 Changed after trying steps 1 and 2: the user likes the look with frames and keeps
 it. There is no second style and no style setting. The "modern" sketches below
@@ -118,11 +118,12 @@ Each step is a commit that works and passes all tests.
 3. **Live tool input**, approval inside the block. Done.
    With oMLX, which sends calls in one piece: a "working · 12s" clock.
 4. **Thinking** folds; empty thinking blocks are not shown. Done.
-5. **To-do list.** `TodoWrite` exists in `cersei-tools` but no tool tier offers it.
+5. **To-do list.** Done. Measured with Qwen4-35B: used for a six-step job only, same
+   results with and without it. `TodoWrite` exists in `cersei-tools` but no tool tier offers it.
    Add it to medium and full, never to simple, with a switch in `/settings`
    (`todos`, on by default). Compare benchmark results before and after:
    one more tool can distract a small model.
-6. Readable summaries for background tools instead of raw JSON. (The modern
+6. Readable summaries for background tools instead of raw JSON. Done. (The modern
    style and its setting are dropped, see above.)
 7. Trial on Kali and Mac, screenshots, README, release.
 

@@ -675,6 +675,9 @@ fn build_system_prompt(config: &Config, prompts: &crate::prompts::Prompts, model
 
     let mut prompt = prompts.render(&config.persona, tier, model);
     prompt.push_str(&crate::memory::prompt(window, config.max_tokens));
+    if config.todos && tier != "simple" {
+        prompt.push_str("\n- TodoWrite: show the user a to-do list. For work with four or more steps, write the list first, then send it again each time a step is done. Not for questions or small tasks.\n");
+    }
     if matches!(tier, "medium" | "full") {
         prompt.push_str("\n# Background commands\nUse BackgroundStart for a long noninteractive command when independent work can continue. Keep its task ID and use BackgroundOutput to check progress and actual exit status before reporting success. Use BackgroundList to recover IDs and BackgroundStop to terminate work. Avoid tight polling. These are shell jobs, not agents; they stop on CLI exit, session switch, or switching to simple tools. Foreground turn cancellation does not stop them.\n");
         if auto_background_bash_enabled() {
@@ -890,6 +893,10 @@ async fn build_agent(config: &mut Config, prompts: &crate::prompts::Prompts, ski
                 report.extend(mcp_configs.iter().map(|entry| (entry.name.clone(), Err(e.to_string()))));
             }
         }
+    }
+
+    if config.todos && tier != "simple" {
+        tools.push(Box::new(cersei_tools::todo_write::TodoWriteTool));
     }
 
     // Search comes from the server's own endpoint, so it is only available on
@@ -1790,6 +1797,7 @@ async fn rebuild_agent(
             }
             *agent = new_agent;
             render::forget_model_observations();
+            crate::transcript::todos(Vec::new());
             *current_model = resolved.clone();
             *is_first = true;
             eprintln!(
@@ -2277,6 +2285,7 @@ pub async fn run(cli: Cli, config: Config) -> anyhow::Result<()> {
                         session = journal; config = next; skills = next_skills; agent = next_agent; current_model = model;
                         is_first = agent.messages().is_empty();
                         render::forget_model_observations();
+                        crate::transcript::todos(Vec::new());
                         status::set_reasoning(config.reasoning_effort.as_deref(), !is_local_provider(&config) || !config.reasoning_choices(&current_model).is_empty() || config.reasoning_effort.is_some());
                         render::set_thinking_visible(config.show_thinking);
                         status::reset_tokens(); status::update_usage(&agent.usage());
