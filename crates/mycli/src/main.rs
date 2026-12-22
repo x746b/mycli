@@ -1,6 +1,7 @@
 //! mycli — Lightweight AI coding CLI.
 //! Local-first (oMLX), cloud-ready (Kimi, DeepSeek).
 
+mod audit;
 mod config;
 mod help;
 mod background;
@@ -99,6 +100,10 @@ pub struct Cli {
     #[arg(long, value_name = "DIR")]
     pub allow: Vec<String>,
 
+    /// Record which traffic leaves the local lab, and report it on exit
+    #[arg(long)]
+    pub audit: bool,
+
     /// Show config and exit
     #[arg(long)]
     pub show_config: bool,
@@ -159,6 +164,7 @@ async fn main() -> anyhow::Result<()> {
         return view::show(&file);
     }
     links::init(&cfg.open, &cfg.working_dir);
+    let audit = cli.audit;
 
     reasoning_cache::init();
     if let Some(model) = cli.discover_reasoning.clone() {
@@ -180,7 +186,9 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    audit::startup(&cfg, audit)?;
     let result = repl::run(cli, cfg).await;
     background::MANAGER.shutdown(None).await;
+    audit::finish();
     result
 }

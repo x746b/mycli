@@ -380,8 +380,9 @@ pub fn draw() {
     }
 
     let left = format!(
-        "{}↑{} ↓{}{speed} · ctx {} · {} · think:{}{}",
+        "{}{}↑{} ↓{}{speed} · ctx {} · {} · think:{}{}",
         if cersei_tools::sandbox::active().is_none() { format!("{}sandbox off{RESET}{DIM} · ", ui::YELLOW) } else { String::new() },
+        crate::audit::badge().map(|text| format!("{text}{DIM} · ")).unwrap_or_default(),
         fmt_tokens(state.total_in),
         fmt_tokens(state.total_out),
         ctx,

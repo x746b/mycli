@@ -78,6 +78,17 @@ pub const GROUPS: &[Group] = &[
                 usage!("/sandbox allow <dir>", "Also let the model write in a directory, for this session"),
                 usage!("/sandbox on|off", "Switch it for this session"),
             ], notes: &["Commands that need sudo or raw sockets can ask you to run them outside."] },
+        Command { name: "audit", aliases: &[], summary: "What traffic left the local lab",
+            usages: &[
+                usage!("/audit on", "Record for 10 minutes; the status line counts what left"),
+                usage!("/audit on <time>", "Record for 90s, 30m or 2h; 0 for no limit"),
+                usage!("/audit on only <address>", "Start, showing only these addresses, networks or hosts"),
+                usage!("/audit on except <address>", "Start, showing everything but these"),
+                usage!("/audit", "Report so far"),
+                usage!("/audit only|except <address>", "Change what is shown; everything stays recorded"),
+                usage!("/audit all", "Show everything again"),
+                usage!("/audit off", "Stop and show the final report"),
+            ], notes: &["Reports only; nothing is blocked. HTTPS shows who, when and how much, not the content."] },
         Command { name: "tasks", aliases: &[], summary: "Background commands (medium/full tiers)",
             usages: &[
                 usage!("/tasks [list]", "List background commands"),

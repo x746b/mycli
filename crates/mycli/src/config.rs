@@ -254,6 +254,7 @@ pub struct Config {
     /// Programs behind clickable file links. Global config only.
     pub open: OpenConfig,
     pub sandbox: SandboxConfig,
+    pub audit: AuditConfig,
     /// Working directory (not serialized)
     #[serde(skip)]
     pub working_dir: PathBuf,
@@ -271,6 +272,15 @@ pub struct SandboxConfig {
     /// Unset: on, except for the blueteam persona.
     pub network: Option<bool>,
     pub personas: BTreeMap<String, SandboxPersona>,
+}
+
+/// `/audit`. Global config only.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AuditConfig {
+    pub on_start: bool,
+    /// Addresses and networks that belong to the lab, besides private ones.
+    pub lab: Vec<String>,
 }
 
 /// Additions for one persona.
@@ -355,6 +365,7 @@ impl Default for Config {
             reasoning_levels: None,
             open: OpenConfig::default(),
             sandbox: SandboxConfig::default(),
+            audit: AuditConfig::default(),
             working_dir: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
         }
     }
@@ -882,6 +893,10 @@ fn load_project_toml(path: &Path) -> Option<Config> {
     if loaded.omlx_ssh.take().is_some() {
         eprintln!("Warning: omlx_ssh is ignored in project config; set it in {}", global_config_path().display());
     }
+    if loaded.audit != AuditConfig::default() {
+        loaded.audit = AuditConfig::default();
+        eprintln!("Warning: [audit] is ignored in project config; set it in {}", global_config_path().display());
+    }
     if loaded.sandbox != SandboxConfig::default() {
         loaded.sandbox = SandboxConfig::default();
         eprintln!("Warning: [sandbox] is ignored in project config; set it in {}", global_config_path().display());
@@ -952,6 +967,7 @@ fn merge(base: &mut Config, overlay: Config) {
     if overlay.thinking.is_some() { base.thinking = overlay.thinking; }
     base.local.extend(overlay.local);
     if overlay.skill_paths.is_some() { base.skill_paths = overlay.skill_paths; }
+    if overlay.audit != defaults.audit { base.audit = overlay.audit; }
     if overlay.sandbox != defaults.sandbox { base.sandbox = overlay.sandbox; }
     if overlay.open != defaults.open { base.open = overlay.open; }
     if overlay.omlx_ssh.is_some() { base.omlx_ssh = overlay.omlx_ssh; }

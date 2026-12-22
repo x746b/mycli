@@ -300,6 +300,7 @@ impl Manager {
             for path in &job.paths { let _ = std::fs::remove_file(path); }
         }
         cersei_tools::sandbox::cleanup();
+        crate::audit::abort();
     }
 }
 

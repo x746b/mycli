@@ -315,6 +315,7 @@ impl MyHelper {
                 "/tools",
                 "/tasks",
                 "/sandbox",
+                "/audit",
                 "/mcp",
                 "/usage",
                 "/persona",
@@ -845,6 +846,7 @@ async fn build_agent(config: &mut Config, prompts: &crate::prompts::Prompts, ski
 
     // Before tools and MCP servers exist: both are set up under the policy.
     crate::sandbox::apply(config)?;
+    crate::audit::expect(&config.base_url);
     let system_prompt = build_system_prompt(config, prompts, &resolved_model, context_window.unwrap_or_else(|| cersei_agent::compact::context_window_for_model(&resolved_model)));
     let tier = config::resolve_tool_tier(config);
     let mut tools = build_tools(tier, &config.working_dir, skills);
@@ -1669,6 +1671,13 @@ fn handle_command(cmd: &str, args: &str, config: &Config, current_model: &str, p
                 }
             }
         }
+        "audit" => {
+            match crate::audit::slash(args.trim(), config) {
+                Ok(output) => { eprint!("{output}"); status::draw(); }
+                Err(error) => eprintln!("  {RED}{error}{RESET}"),
+            }
+            CommandResult::Continue
+        }
         "sandbox" => {
             match crate::sandbox::slash(args.trim(), config) {
                 Ok(output) => { eprint!("{output}"); status::draw(); }
@@ -2150,6 +2159,7 @@ pub async fn run(cli: Cli, config: Config) -> anyhow::Result<()> {
         for notice in crate::reasoning_cache::take_notices() {
             renderer.notice(&notice);
         }
+        if let Some(report) = crate::audit::take_finished() { eprint!("{report}"); }
         prompt_open();
         // Anything typed while the model was working was consumed by the key
         // watcher; put it back so type-ahead survives.

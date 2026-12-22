@@ -224,6 +224,7 @@ mycli -p redteam -t full -m orcarouter_Qwen3.8-27B-Uncensored "cybersec prompt"
 | `-C, --directory` | Working directory |
 | `--show-config` | Print resolved config with API keys and sensitive MCP environment values redacted, then exit |
 | `--discover-reasoning [model]` | Read reasoning levels from local chat templates (all oMLX models, or one), print a table, save `reasoning.toml`, exit |
+| `--audit` | Record what leaves the local lab and report on exit (see [Audit](#audit)) |
 | `--no-sandbox` | Run commands and file tools without the [sandbox](#sandbox) for this session |
 | `--allow <dir>` | Let the model also write in a directory for this session (repeatable) |
 | `--setup-links` | Register clickable file links for this user, exit (see [Clickable file links](#clickable-file-links)) |
@@ -270,6 +271,37 @@ shared, and other processes stay visible.
 Linux needs bubblewrap (`sudo apt install bubblewrap`). If the sandbox cannot start, commands
 are refused rather than run without it. MCP servers and hooks run outside; `sandbox = true` in
 a server's table puts it inside. Benchmarks run with `--no-sandbox`.
+
+### Audit
+
+`/audit on` records which traffic leaves the local lab and which process sent it. It reports
+only; nothing is blocked.
+
+| Command | |
+|---|---|
+| `/audit on [time]` | Record for 10 minutes, or for `90s`, `30m`, `2h`; `0` for no limit |
+| `/audit on [time] only <address>...` | Show only these addresses, networks (`1.2.3.0/24`) or hosts (`openai.com`) |
+| `/audit on [time] except <address>...` | Show everything but these |
+| `/audit` | Report so far |
+| `/audit only`, `except`, `all` | Change what is shown. Everything stays recorded, and hidden destinations are counted |
+| `/audit off` | Stop and show the final report |
+
+`--audit` records from start to exit. The status line counts destinations reached by mycli and
+what it started, and turns red for Anthropic, OpenAI, Google and known telemetry services. The
+provider you use is `EXPECTED` when mycli itself contacts it, not when a command does.
+
+The lab is this machine plus private addresses, so the LAN and HTB targets count as inside:
+
+```toml
+[audit]                            # global config only
+on_start = false                   # true: same as --audit
+lab = ["203.0.113.0/24"]           # your own public addresses
+```
+
+Recording needs `tshark` and permission to capture (on Kali the `wireshark` group, on macOS
+Wireshark's ChmodBPF package). Without it mycli only samples open connections and marks the
+report `INCOMPLETE`. HTTPS shows who, when and how much, not the content. A connection that was
+open before the audit may show an address instead of a name.
 
 ### Clickable file links
 
@@ -332,6 +364,7 @@ existing files and directories and never runs them; `[open]` in a project config
 | `/tasks [list]` | List background commands (medium/full) |
 | `/tasks output <id>` | Read current background output and exit status |
 | `/tasks stop <id>` / `/tasks stop all` | Stop one or all background commands |
+| `/audit` | Show what left the local lab; `on [time]`, `off`, `only`/`except <address>` |
 | `/sandbox` | Show what the model can reach; `on`, `off` and `allow <dir>` change it for this session |
 | `/persona [name]` | Pick or switch to any configured persona |
 | `/skill [name args]` | Pick or run a skill; `list`, `paths`, and `reload` inspect/manage the catalog |
