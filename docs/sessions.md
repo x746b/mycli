@@ -35,6 +35,11 @@ is archived as metadata rather than replayed as an incomplete signed thinking bl
 An abrupt kill retains the last committed checkpoint, not necessarily the last token
 that appeared on screen.
 
+In a terminal, resuming prints the active conversation again: prompts, answers,
+reasoning (folded), tool calls with a preview of their results, and the to-do list.
+Durations are not saved. After compaction, the summarized part is only mentioned; the
+full text remains in `transcript.jsonl`.
+
 Compaction appends a context-replacement event. It does not rewrite or erase previous
 transcript entries. `context.json` is written through a same-directory temporary file
 and atomic rename; the journal is synced first and is authoritative for recovery.

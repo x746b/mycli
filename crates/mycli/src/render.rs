@@ -41,6 +41,7 @@ pub fn answered() -> bool { ANSWERED.load(Ordering::Relaxed) }
 
 pub fn note_turn() {
     ANSWERED.store(false, Ordering::Relaxed);
+    INTERRUPTED.store(false, Ordering::Relaxed);
     TURNS_SEEN.fetch_add(1, Ordering::Relaxed);
 }
 
@@ -117,7 +118,7 @@ pub struct Renderer {
     pub tool_start_seq: Option<&'static AtomicU64>,
 }
 
-const TODO_TOOL: &str = "TodoWrite";
+pub const TODO_TOOL: &str = "TodoWrite";
 
 struct StreamedCode {
     item: u64,
@@ -349,7 +350,7 @@ impl Renderer {
             // Some models open and close their reasoning without any.
             if !self.think_text.trim().is_empty() {
                 let text = self.think_text.trim_matches('\n').to_string();
-                transcript::block(Block::Thought { text, secs: self.think_since.elapsed().as_secs() });
+                transcript::block(Block::Thought { text, secs: Some(self.think_since.elapsed().as_secs()) });
                 self.last_thinking = std::mem::take(&mut self.think_text);
             }
             return;
@@ -437,7 +438,7 @@ impl Renderer {
         self.calls.retain(|call| call.id != id);
         self.show_calls();
         if let Some(call) = self.pending.take() { transcript::block(call); }
-        transcript::block(Block::tool_result(name, result, is_error, duration));
+        transcript::block(Block::tool_result(name, result, is_error, Some(duration)));
     }
 
     // \u{2500}\u{2500}\u{2500} Diagnostics \u{2500}\u{2500}\u{2500}
@@ -515,6 +516,7 @@ impl Renderer {
     pub fn stopped(&mut self) {
         self.flush();
         self.drop_calls();
+        print_interrupted();
     }
 
     pub fn complete(&mut self) {
@@ -541,10 +543,17 @@ impl Renderer {
     }
 }
 
-/// Told the user their Esc was seen. Printed from the key watcher thread, so
-/// it is one write and deliberately short.
+/// The user pressed Esc. With a live part the clock says so at once, and the
+/// mark follows when the unfinished answer is printed; see [`Renderer::stopped`].
 pub fn interrupt_notice() {
-    eprint!("\n  {YELLOW}\u{2718} interrupted{RESET}\n");
+    INTERRUPTED.store(true, Ordering::Relaxed);
+    if !transcript::stopping() { print_interrupted(); }
+}
+
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+fn print_interrupted() {
+    if INTERRUPTED.swap(false, Ordering::Relaxed) { eprint!("\n  {YELLOW}\u{2718} interrupted{RESET}\n"); }
 }
 
 // ─── Startup banner ─────────────────────────────────────────────────────────

@@ -349,7 +349,7 @@ impl Hinter for MyHelper {
         hint
     }
 }
-/// Whether the line being read is a prompt for the model, not a name or a Y/n.
+/// Whether the main input line is read: a prompt for the model, not a name or a Y/n.
 static PREDICTING: AtomicBool = AtomicBool::new(false);
 
 /// Tab and → take the predicted word, with the space after it, or on an empty
@@ -418,7 +418,8 @@ impl ConditionalEventHandler for SubmitInput {
         _positive: bool,
         ctx: &rustyline::EventContext<'_>,
     ) -> Option<Cmd> {
-        Some(if ctx.line().trim().is_empty() {
+        // Elsewhere an empty line is an answer: the default, or none.
+        Some(if ctx.line().trim().is_empty() && PREDICTING.load(Ordering::Relaxed) {
             Cmd::Noop
         } else {
             Cmd::AcceptLine
@@ -2188,6 +2189,9 @@ pub async fn run(cli: Cli, config: Config) -> anyhow::Result<()> {
     if !agent.messages().is_empty() { status::after_compaction(agent.context_estimate()); }
     status::draw();
 
+    // Empty unless a session is resumed.
+    crate::replay::show(&agent.messages());
+
     // Commands chosen in /settings, run as if they had been typed.
     let mut queued = std::collections::VecDeque::<String>::new();
     loop {
@@ -2335,6 +2339,7 @@ pub async fn run(cli: Cli, config: Config) -> anyhow::Result<()> {
                         status::reset_tokens(); status::update_usage(&agent.usage());
                         status::after_compaction(agent.context_estimate());
                         status::set_context(&current_model, &config.provider, &config.persona, &config.working_dir, agent.context_window());
+                        crate::replay::show(&agent.messages());
                         renderer.notice(&format!("Resumed {} ({})", session.snapshot().metadata.name, session.snapshot().metadata.id));
                     }
                     Ok(None) => {}

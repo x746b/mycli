@@ -106,6 +106,8 @@ struct Live {
     /// which hides `block` meanwhile.
     dialog: Option<Block>,
     about: Option<Block>,
+    /// The user interrupted; the clock says so until the turn has ended.
+    stopping: bool,
     /// Typed ahead for the next prompt.
     typed: String,
     /// The rows on screen, and the clock they show.
@@ -231,7 +233,7 @@ impl Transcript {
             Some(dialog) => dock.extend(dialog.draw().trim_end_matches('\n').split('\n').map(String::from)),
             None => {
                 let done = self.todos.iter().filter(|todo| todo.done()).count();
-                let mut clock = format!("working · {}", crate::ui::duration(live.since.elapsed().as_secs()));
+                let mut clock = format!("{} · {}", if live.stopping { "stopping" } else { "working" }, crate::ui::duration(live.since.elapsed().as_secs()));
                 if done < self.todos.len() {
                     // Dropped first when there is little room.
                     dock.push(String::new());
@@ -402,7 +404,7 @@ pub struct Working(());
 pub fn work() -> Option<Working> {
     let mut t = TRANSCRIPT.lock();
     if !t.on { return None; }
-    t.live = Some(Live { since: Instant::now(), block: None, dialog: None, about: None, typed: String::new(), painted: Vec::new(), clock: u64::MAX, changed: true });
+    t.live = Some(Live { since: Instant::now(), block: None, dialog: None, about: None, stopping: false, typed: String::new(), painted: Vec::new(), clock: u64::MAX, changed: true });
     let text = t.emit("");
     write(&mut io::stdout(), &text);
     Some(Working(()))
@@ -476,6 +478,15 @@ pub fn todos(todos: Vec<Todo>) {
     let mut t = TRANSCRIPT.lock();
     t.todos = todos;
     if let Some(live) = &mut t.live { live.changed = true; }
+}
+
+/// The turn is being interrupted. False without a live part.
+pub fn stopping() -> bool {
+    let mut t = TRANSCRIPT.lock();
+    let Some(live) = &mut t.live else { return false };
+    live.stopping = true;
+    live.changed = true;
+    true
 }
 
 /// Show the text typed for the next prompt.
@@ -676,7 +687,7 @@ mod tests {
     #[test]
     fn live_rows_keep_the_input_line_last_and_do_not_jump() {
         let mut t = transcript();
-        t.live = Some(Live { since: Instant::now(), block: Some(Block::Text("a\nb\nc\n".into())), dialog: None, about: None,
+        t.live = Some(Live { since: Instant::now(), block: Some(Block::Text("a\nb\nc\n".into())), dialog: None, about: None, stopping: false,
             typed: "next".into(), painted: Vec::new(), clock: 0, changed: true });
         let rows = |t: &Transcript, height| t.live_rows("", height).iter().map(|row| crate::ui::strip_ansi(row)).collect::<Vec<_>>();
         let first = rows(&t, 0);

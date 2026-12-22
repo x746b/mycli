@@ -33,7 +33,7 @@ pub enum Block {
     /// Reasoning in the live part: its last rows.
     Reasoning { text: String, since: Instant },
     /// Finished reasoning: one line, or all of it while [`open_thoughts`].
-    Thought { text: String, secs: u64 },
+    Thought { text: String, secs: Option<u64> },
     /// Tool calls that have not finished: being written, waiting or running.
     Calls(Vec<Call>),
     /// The to-do list as it was when a turn ended.
@@ -118,7 +118,7 @@ impl Block {
         }
     }
 
-    pub fn tool_result(name: &str, result: &str, is_error: bool, duration: Duration) -> Self {
+    pub fn tool_result(name: &str, result: &str, is_error: bool, duration: Option<Duration>) -> Self {
         let whole = full_tool_output();
         if let (false, false, Some((head, lines))) = (whole, is_error, crate::background::summary(result)) {
             let more = lines.len().saturating_sub(RESULT_PREVIEW);
@@ -179,7 +179,10 @@ impl Block {
             }
             Block::Reasoning { text, since } => draw_reasoning(text, since.elapsed().as_secs()),
             Block::Thought { text, secs } => {
-                let title = format!("\n  {DIM}{ITALIC}✻ Thought for {}{RESET}", ui::duration((*secs).max(1)));
+                let title = match secs {
+                    Some(secs) => format!("\n  {DIM}{ITALIC}✻ Thought for {}{RESET}", ui::duration((*secs).max(1))),
+                    None => format!("\n  {DIM}{ITALIC}✻ Thought{RESET}"),
+                };
                 if open_thoughts() {
                     format!("{title}\n{}", thinking_rows(text, thinking_width()))
                 } else {
@@ -334,15 +337,14 @@ fn draw_tool_result(head: &str, lines: &[String], more: usize, is_error: bool, w
 }
 
 /// One-line outcome for a finished tool: what it produced and how long it took.
-fn summarize_result(name: &str, result: &str, lines: usize, is_error: bool, duration: Duration) -> String {
-    let secs = duration.as_secs_f64();
-    let took = if secs >= 1.0 {
-        format!("{secs:.1}s")
-    } else {
-        format!("{}ms", duration.as_millis())
-    };
+fn summarize_result(name: &str, result: &str, lines: usize, is_error: bool, duration: Option<Duration>) -> String {
+    // Not known for a resumed session.
+    let took = duration.map_or_else(String::new, |duration| {
+        let secs = duration.as_secs_f64();
+        if secs >= 1.0 { format!(" · {secs:.1}s") } else { format!(" · {}ms", duration.as_millis()) }
+    });
     if is_error {
-        return format!("{name} failed · {took}");
+        return format!("{name} failed{took}");
     }
     let shape = if result.trim().is_empty() {
         "no output".to_string()
@@ -351,7 +353,7 @@ fn summarize_result(name: &str, result: &str, lines: usize, is_error: bool, dura
     } else {
         format!("{lines} lines")
     };
-    format!("{shape} · {took}")
+    format!("{shape}{took}")
 }
 
 // ─── Approval ───────────────────────────────────────────────────────────────
@@ -428,12 +430,13 @@ mod tests {
 
     #[test]
     fn result_summary_reports_shape_and_timing() {
-        let d = Duration::from_millis(120);
+        let d = Some(Duration::from_millis(120));
         assert_eq!(summarize_result("Bash", "", 0, false, d), "no output · 120ms");
+        assert_eq!(summarize_result("Bash", "hi", 1, false, None), "2 chars");
         assert_eq!(summarize_result("Bash", "hi", 1, false, d), "2 chars · 120ms");
         assert_eq!(summarize_result("Bash", "a\nb\nc", 3, false, d), "3 lines · 120ms");
         assert_eq!(
-            summarize_result("Bash", "boom", 1, true, Duration::from_millis(2500)),
+            summarize_result("Bash", "boom", 1, true, Some(Duration::from_millis(2500))),
             "Bash failed · 2.5s"
         );
     }
@@ -441,10 +444,10 @@ mod tests {
     #[test]
     fn result_previews_skip_leading_blanks_and_count_the_rest() {
         let result = format!("\n\n{}", (1..=9).map(|n| format!("line {n}\n")).collect::<String>());
-        let drawn = ui::strip_ansi(&Block::tool_result("Bash", &result, false, Duration::ZERO).draw());
+        let drawn = ui::strip_ansi(&Block::tool_result("Bash", &result, false, Some(Duration::ZERO)).draw());
         assert!(drawn.contains("⎿ ✓ 11 lines · 0ms\r\n    line 1\r\n") && drawn.contains("line 6") && !drawn.contains("line 7"));
         assert!(drawn.contains("… +5 lines · ctrl+t"));
-        let empty = ui::strip_ansi(&Block::tool_result("Bash", "\n\n", false, Duration::ZERO).draw());
+        let empty = ui::strip_ansi(&Block::tool_result("Bash", "\n\n", false, Some(Duration::ZERO)).draw());
         assert_eq!(empty, "  ⎿ ✓ no output · 0ms\r\n");
     }
 }

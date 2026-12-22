@@ -21,6 +21,7 @@ mod reasoning_cache;
 mod reasoning_discovery;
 mod sandbox;
 mod render;
+mod replay;
 mod repl;
 mod settings;
 mod suggest;
