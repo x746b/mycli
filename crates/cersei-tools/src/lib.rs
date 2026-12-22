@@ -63,6 +63,9 @@ pub trait Tool: Send + Sync {
         ToolCategory::Custom
     }
 
+    /// How many calls of this tool in one answer may run at the same time.
+    fn at_once(&self) -> usize { 1 }
+
     /// Execute the tool with the given JSON input.
     async fn execute(&self, input: Value, ctx: &ToolContext) -> ToolResult;
 

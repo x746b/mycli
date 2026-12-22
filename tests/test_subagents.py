@@ -9,6 +9,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -28,9 +29,11 @@ class API(test_resize.API):
         helper = 'You are a helper' in system
         self.server.requests.append((helper, body))
         done = sum(m['role'] == 'tool' for m in messages)
-        calls, text = [], 'HELPER REPORT' if helper else 'MAIN DONE'
-        if helper and done < len(self.server.steps):
-            calls = [self.server.steps[done]]
+        job = next((str(m.get('content'))[4:] for m in messages if str(m.get('content')).startswith('JOB ')), '')
+        steps = self.server.per_job.get(job, self.server.steps)
+        calls, text = [], ('REPORT ' + job if job in self.server.per_job else 'HELPER REPORT') if helper else 'MAIN DONE'
+        if helper and done < len(steps):
+            calls = [steps[done]]
         elif not helper and not done:
             calls = [('Agent', {'description': name, 'prompt': f'JOB {name}'}) for name in self.server.jobs]
         delta = {'content': text} if not calls else {'tool_calls': [
@@ -48,6 +51,7 @@ class API(test_resize.API):
 
 def main():
     server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), API)
+    server.per_job = {}
     threading.Thread(target=server.serve_forever, daemon=True).start()
     with tempfile.TemporaryDirectory(prefix='mycli-helpers-', dir='/var/tmp') as directory:
         root = Path(directory)
@@ -142,16 +146,61 @@ def main():
             assert not (project / 'one.txt').exists() and not (home / 'escaped.txt').exists()
             print('PASS: every step of a helper asks the user, says who asks, and obeys the answer')
 
+            def new_conversation(tier):
+                key('C-u')  # the early key press went to the input line
+                tm('send-keys', '-t', 'main', '-l', f'/tools {tier}')
+                key('Enter')
+                wait_for(lambda: f'Tools: {tier.capitalize()}' in screen().split('/tools')[-1], 'new conversation')
+                time.sleep(.3)
+
+            # Three jobs, two at a time. Each command waits for the other one, so
+            # they only finish when they really run together.
+            new_conversation('full')
+            meet = 'touch {0}; for i in $(seq 80); do [ -e {1} ] && exit 0; sleep .05; done; exit 1'
+            server.per_job = {'first': [('Bash', {'command': meet.format('a', 'b')})], 'second': [('Bash', {'command': meet.format('b', 'a')})],
+                              'third': [('Bash', {'command': 'ls a b'})]}
+            load([], jobs=('first', 'second', 'third'))
+            go()
+            wait_for(lambda: 'enter confirm' in screen(), 'first question')
+            text = screen()
+            assert text.count('enter confirm') == 1, 'one question at a time:\n' + text
+            key('y', 'y')  # the second press comes too early for the next question
+            time.sleep(.25)
+            assert not (project / 'a').exists() or not (project / 'b').exists(), 'a double press must not answer two questions'
+            wait_for(lambda: 'enter confirm' in screen(), 'second question')
+            time.sleep(.5)
+            text = screen()
+            if '--show' in sys.argv: print(text)
+            key('y')
+            wait_for(lambda: 'Bash' in screen() and 'helper: third' in screen(), 'third question')
+            key('y')
+            finished()
+            text = screen()
+            if '--show' in sys.argv: print(text)
+            messages = bodies(False)[-1]['messages']
+            results = [m['content'] for m in messages if m['role'] == 'tool']
+            assert results == ['REPORT first', 'REPORT second', 'REPORT third'], results
+            assert [m['tool_call_id'] for m in messages if m['role'] == 'tool'] == ['c00', 'c01', 'c02']
+            commands = json.dumps([body['messages'] for body in bodies(True)])
+            assert 'Exit code 1' not in commands, commands
+            assert text.index('◆ Agent  first') < text.index('◆ Agent  second') < text.index('◆ Agent  third')
+            server.per_job = {}
+            print('PASS: two helpers work at once, questions queue up, reports keep their order')
+
+            load([], jobs=[f'job {n}' for n in range(10)])
+            new_conversation('medium')
+            go()
+            finished()
+            results = [m['content'] for m in bodies(False)[-1]['messages'] if m['role'] == 'tool']
+            assert len(results) == 10 and sum('Only 8 helpers' in r for r in results) == 2 and len(bodies(True)) == 8, results
+            print('PASS: no more than eight helpers per answer')
+
             key('C-u')
             tm('send-keys', '-t', 'main', '-l', '/clear')
             key('Enter')
             time.sleep(.3)
             load([('Bash', {'command': 'touch began; sleep 3; touch ended'})])
-            # A new conversation would be cleaner; the mock only needs one without tool results.
-            tm('send-keys', '-t', 'main', '-l', '/tools full')
-            key('Enter')
-            wait_for(lambda: 'Tools: Full' in screen(), 'new conversation')
-            time.sleep(.3)
+            new_conversation('full')
             go()
             wait_for(lambda: 'enter confirm' in screen(), 'question')
             time.sleep(.2)

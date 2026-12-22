@@ -56,6 +56,13 @@ fn arm_turn_cancel() -> CancellationToken {
     token
 }
 
+fn turn_cancelled() -> bool {
+    TURN_CANCEL.lock().as_ref().is_some_and(|token| token.is_cancelled())
+}
+
+/// How long after an answer a key press still belongs to it.
+const SETTLE: std::time::Duration = std::time::Duration::from_millis(400);
+
 /// Trip the current turn's token, if a turn is running.
 fn cancel_current_turn() {
     if let Some(token) = TURN_CANCEL.lock().as_ref() {
@@ -98,6 +105,12 @@ impl PermissionPolicy for AutoApprove {
 }
 
 struct InteractivePermissions {
+    questions: Arc<Questions>,
+    /// Helpers may ask at the same time; the user sees one question at a time.
+    queue: tokio::sync::Mutex<()>,
+}
+
+struct Questions {
     session_allowed: Mutex<HashSet<String>>,
     /// Value of [`TOOL_START_SEQ`] as of the previous decision.
     last_tool_start: Mutex<u64>,
@@ -105,11 +118,15 @@ struct InteractivePermissions {
 
 impl InteractivePermissions {
     fn new() -> Self {
-        Self {
+        let questions = Questions {
             session_allowed: Mutex::new(HashSet::new()),
             last_tool_start: Mutex::new(TOOL_START_SEQ.load(Ordering::SeqCst)),
-        }
+        };
+        Self { questions: Arc::new(questions), queue: tokio::sync::Mutex::new(()) }
     }
+}
+
+impl Questions {
 
     /// Wait (bounded) for the renderer to reach this call's `ToolStart`, so all
     /// prior output is flushed before a dialog is drawn.
@@ -162,7 +179,11 @@ impl InteractivePermissions {
 #[async_trait::async_trait]
 impl PermissionPolicy for InteractivePermissions {
     async fn check(&self, request: &PermissionRequest) -> PermissionDecision {
-        let decision = self.decide(request);
+        let _turn = self.queue.lock().await;
+        // Waiting for a key must not stop the other helpers.
+        let (questions, asked) = (self.questions.clone(), request.clone());
+        let decision = tokio::task::spawn_blocking(move || questions.decide(&asked)).await
+            .unwrap_or_else(|_| PermissionDecision::Deny("The question failed.".into()));
         PERMISSION_SEQ.fetch_add(1, Ordering::SeqCst);
         decision
     }
@@ -200,6 +221,12 @@ fn permission_prompt(req: &PermissionRequest, offer_session: bool) -> char {
         return input.trim().chars().next().unwrap_or('n');
     }
     keys::enter();
+    // When questions follow each other closely, a second key press meant for the
+    // last one must not answer this one.
+    static ANSWERED: Mutex<Option<Instant>> = Mutex::new(None);
+    if let Some(since) = ANSWERED.lock().map(|at| at.elapsed()).filter(|since| *since < SETTLE) {
+        std::thread::sleep(SETTLE - since);
+    }
     // Only keys pressed from here on may answer.
     keys::stash_pending();
 
@@ -216,6 +243,9 @@ fn permission_prompt(req: &PermissionRequest, offer_session: bool) -> char {
     show(sel, false);
 
     let result = loop {
+        // The turn may end while the question is open.
+        if turn_cancelled() { break 'n'; }
+        if !event::poll(RESIZE_CHECK).unwrap_or(true) { continue; }
         if let Ok(Event::Key(KeyEvent { code, .. })) = event::read() {
             match code {
                 KeyCode::Left | KeyCode::BackTab => {
@@ -236,6 +266,7 @@ fn permission_prompt(req: &PermissionRequest, offer_session: bool) -> char {
         }
     };
 
+    *ANSWERED.lock() = Some(Instant::now());
     keys::exit();
     keys::unpark();
 
@@ -1021,7 +1052,7 @@ async fn build_agent(config: &mut Config, prompts: &crate::prompts::Prompts, ski
     let settings = ModelSettings::new(config, &resolved_model, context_window, effort);
     if config.subagents > 0 && tier != "simple" {
         let (provider, settings, prompt) = (provider.clone(), settings.clone(), helper_prompt(config, &prompts.description(&config.persona)));
-        tools.push(Box::new(cersei_agent::agent_tool::AgentTool::new(HELPER_STEPS, move || {
+        tools.push(Box::new(cersei_agent::agent_tool::AgentTool::new(HELPER_STEPS, config.subagents as usize, move || {
             settings.apply(Agent::builder()).shared_provider(provider.clone())
                 .tools(helper_tools()).system_prompt(prompt.clone())
         })));
@@ -1220,6 +1251,8 @@ async fn run_prompt(
             _ => {}
         }
     }
+    // A question that was open when the turn was cancelled gives the keyboard back.
+    while PERMISSION_ACTIVE.load(Ordering::SeqCst) { tokio::time::sleep(std::time::Duration::from_millis(5)).await; }
 
     Ok(())
 }

@@ -282,23 +282,25 @@ const WRITING_ROWS: usize = 12;
 
 fn draw_calls(calls: &[Call]) -> String {
     let mut out = String::new();
+    // Nothing runs before the answer with all calls is complete.
+    let written = calls.iter().any(|call| call.since.is_some());
     for (at, call) in calls.iter().enumerate() {
         let (icon, color) = ui::tool_style(&call.name);
         let content = ["content", "new_string"].iter().find_map(|key| crate::partial::field(&call.json, key));
         let state = match (&call.since, &content) {
             (Some(since), _) => format!("running · {}", ui::duration(since.elapsed().as_secs())),
-            (None, _) if at + 1 < calls.len() => "waiting".to_string(),
+            (None, _) if written || at + 1 < calls.len() => "waiting".to_string(),
             (None, Some(content)) => format!("writing · {} lines", content.lines().count()),
             (None, None) => "writing".to_string(),
         };
-        let target = ["file_path", "command", "pattern", "url"].iter()
+        let target = ["file_path", "command", "pattern", "url", "description"].iter()
             .find_map(|key| crate::partial::field(&call.json, key)).unwrap_or_default();
         let target = target.split_whitespace().collect::<Vec<_>>().join(" ");
         let room = ui::panel_width().saturating_sub(ui::display_width(&call.name) + state.len() + 9);
         out.push_str(&format!("{}  {color}{BOLD}{icon} {}{RESET}  {DIM}{}  {state}{RESET}\n",
-            if at == 0 || calls[at - 1].since.is_some() { "\n" } else { "" }, call.name,
+            if at == 0 { "\n" } else { "" }, call.name,
             ui::truncate(&crate::output_view::safe_text(&target), room)));
-        if let (None, Some(content), true) = (&call.since, &content, at + 1 == calls.len()) {
+        if let (None, Some(content), true) = (&call.since, &content, !written && at + 1 == calls.len()) {
             out.push_str(&last_lines(content, &target, WRITING_ROWS));
         }
     }
@@ -429,7 +431,7 @@ mod tests {
         let drawn = ui::strip_ansi(&draw_calls(&[call(&json[..json.len() - 8], None)]));
         assert!(drawn.contains("Write  a.py  writing · 30 lines") && drawn.contains("   29  x = 29") && !drawn.contains("x = 5\n"), "{drawn}");
         let drawn = ui::strip_ansi(&draw_calls(&[call(&json, Some(Instant::now())), call("{", None)]));
-        assert!(drawn.contains("a.py  running · 0s") && !drawn.contains("x = 29") && drawn.contains("Write    writing"), "{drawn}");
+        assert!(drawn.contains("a.py  running · 0s") && !drawn.contains("x = 29") && drawn.contains("Write    waiting"), "{drawn}");
     }
 
     #[test]

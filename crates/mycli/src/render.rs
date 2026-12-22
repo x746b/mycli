@@ -88,8 +88,8 @@ pub struct Renderer {
     last_thinking: String,
     /// The code block being streamed, and its fence.
     code: Option<StreamedCode>,
-    /// The header of the running call, until its result is known.
-    pending: Option<Block>,
+    /// Headers of running calls by id, until their results are known.
+    pending: Vec<(String, Block)>,
     /// The to-do list of a running call, and the last one of this turn.
     todos: Option<Vec<Todo>>,
     /// Tool calls that are written but not finished, in order.
@@ -138,7 +138,7 @@ impl Renderer {
             think_line: String::new(),
             last_thinking: String::new(),
             code: None,
-            pending: None,
+            pending: Vec::new(),
             todos: None,
             calls: Vec::new(),
             think_since: std::time::Instant::now(),
@@ -417,15 +417,21 @@ impl Renderer {
             self.todos = Some(Todo::list(input));
             return;
         }
-        self.pending = Some(Block::tool_call(name, input));
+        let header = Block::tool_call(name, input);
         if transcript::working() {
             // One block for the whole call, printed when it is done.
-            self.calls.retain(|call| call.id != id);
+            self.pending.push((id.into(), header));
             let running = Call { id: id.into(), name: name.into(), json: input.to_string(), since: Some(std::time::Instant::now()) };
-            self.calls.insert(0, running);
+            match self.calls.iter_mut().find(|call| call.id == id) {
+                Some(call) => *call = running,
+                None => self.calls.push(running),
+            }
             self.show_calls();
-        } else if let Some(call) = self.pending.take() {
-            transcript::block(call);
+        } else if name == cersei_agent::agent_tool::NAME {
+            // Several may run at once; the header goes with the result.
+            self.pending.push((id.into(), header));
+        } else {
+            transcript::block(header);
         }
     }
 
@@ -437,7 +443,8 @@ impl Renderer {
         }
         self.calls.retain(|call| call.id != id);
         self.show_calls();
-        if let Some(call) = self.pending.take() { transcript::block(call); }
+        if let Some(at) = self.pending.iter().position(|(call, _)| call == id) { transcript::block(self.pending.remove(at).1); }
+        self.in_tool = !self.pending.is_empty();
         transcript::block(Block::tool_result(name, result, is_error, Some(duration)));
     }
 
@@ -484,7 +491,7 @@ impl Renderer {
         self.calls.clear();
         self.in_tool = false;
         transcript::generating(None);
-        if let Some(call) = self.pending.take() { transcript::block(call); }
+        for (_, call) in self.pending.drain(..) { transcript::block(call); }
     }
 
     fn flush_text_buffer(&mut self) {

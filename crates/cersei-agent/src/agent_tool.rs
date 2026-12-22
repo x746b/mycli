@@ -16,19 +16,23 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 
 pub const NAME: &str = "Agent";
+/// Helpers for one answer of the model; more get an error to read.
+pub const MAX_PER_ANSWER: u32 = 8;
 /// Tokens for the report of a helper that ran out of steps.
 const LAST_WORDS: u32 = 2000;
 
 pub struct AgentTool {
     helper: Arc<dyn Fn() -> AgentBuilder + Send + Sync>,
     max_steps: u32,
+    at_once: usize,
 }
 
 impl AgentTool {
     /// `helper` returns a builder for one helper. Its permission policy,
-    /// session, cancellation and step limit are replaced.
-    pub fn new(max_steps: u32, helper: impl Fn() -> AgentBuilder + Send + Sync + 'static) -> Self {
-        Self { helper: Arc::new(helper), max_steps }
+    /// session, cancellation and step limit are replaced. `at_once` helpers of
+    /// one answer work at the same time, the others wait.
+    pub fn new(max_steps: u32, at_once: usize, helper: impl Fn() -> AgentBuilder + Send + Sync + 'static) -> Self {
+        Self { helper: Arc::new(helper), max_steps, at_once }
     }
 }
 
@@ -69,11 +73,13 @@ impl Tool for AgentTool {
         "Give a self-contained job to a helper agent with its own fresh context and get back a short report. \
          Use it when a job means reading many files or much output of which you only need the conclusion. \
          The helper sees nothing of this conversation: name files, goal and what to report. \
-         Not for small tasks. Two helpers must not write the same file."
+         Not for small tasks. Independent jobs can go into one answer as several calls; two helpers must not write the same file."
     }
 
     /// Starting a helper changes nothing; what it does is asked for one by one.
     fn permission_level(&self) -> PermissionLevel { PermissionLevel::None }
+
+    fn at_once(&self) -> usize { self.at_once }
 
     fn input_schema(&self) -> Value {
         json!({
@@ -212,9 +218,9 @@ mod tests {
     fn tool(max_steps: u32, steps: Vec<Step>) -> (AgentTool, Seen) {
         let seen: Seen = Default::default();
         let log = seen.clone();
-        let tool = AgentTool::new(max_steps, move || {
+        let tool = AgentTool::new(max_steps, 2, move || {
             let mut tools = cersei_tools::all();
-            tools.push(Box::new(AgentTool::new(9, || Agent::builder())));
+            tools.push(Box::new(AgentTool::new(9, 1, || Agent::builder())));
             Agent::builder().provider(Script { steps: Mutex::new(steps.clone()), seen: log.clone() }).model("m")
                 .tools(tools).permission_policy(AllowAll).max_turns(999).working_dir(std::env::temp_dir())
         });

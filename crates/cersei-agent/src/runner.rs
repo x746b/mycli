@@ -7,6 +7,7 @@ use cersei_provider::{CompletionRequest, StreamAccumulator};
 use cersei_tools::permissions::{PermissionDecision, PermissionRequest};
 use cersei_tools::{Tool, ToolContext, ToolResult};
 use cersei_types::*;
+use futures::StreamExt;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::mpsc;
@@ -290,6 +291,73 @@ async fn execute_cancellable(tool: &dyn cersei_tools::Tool, input: serde_json::V
         _ = cancel.cancelled() => ToolResult::error("Tool execution cancelled"),
         result = tool.execute(input, ctx) => result,
     }
+}
+
+/// Id, name, input, result and how long it took.
+type FinishedCall = (String, String, serde_json::Value, ToolResult, std::time::Duration);
+
+/// Run one tool call: permission, hooks, the tool itself.
+async fn run_tool(agent: &Agent, tool_ctx: &ToolContext, turn: u32, cost: f64,
+    tool_id: &str, tool_name: &str, tool_input: &serde_json::Value) -> ToolResult {
+    // Find the tool
+    let tool = agent.tools.iter().find(|t| t.name() == tool_name);
+
+    let result = if let Some(tool) = tool {
+        // Check permissions
+        let perm_req = PermissionRequest {
+            tool_name: tool_name.to_string(),
+            tool_input: tool_input.clone(),
+            permission_level: tool.permission_level(),
+            description: format!("Execute tool '{}'", tool_name),
+            id: tool_id.to_string(),
+            helper: None,
+        };
+
+        let decision = agent.permission_policy.check(&perm_req).await;
+
+        match decision {
+            PermissionDecision::Allow
+            | PermissionDecision::AllowOnce
+            | PermissionDecision::AllowForSession => {
+                // Fire PreToolUse hooks
+                let hook_ctx = HookContext {
+                    event: HookEvent::PreToolUse,
+                    tool_name: Some(tool_name.to_string()),
+                    tool_input: Some(tool_input.clone()),
+                    tool_result: None,
+                    tool_is_error: None,
+                    turn,
+                    cumulative_cost_usd: cost,
+                    message_count: agent.messages.lock().len(),
+                };
+                let hook_action =
+                    cersei_hooks::run_hooks(&agent.hooks, &hook_ctx).await;
+
+                match hook_action {
+                    HookAction::Block(reason) => {
+                        ToolResult::error(format!("Blocked by hook: {}", reason))
+                    }
+                    HookAction::ModifyInput(new_input) => {
+                        execute_cancellable(tool.as_ref(), new_input, tool_ctx, &agent.cancel_token).await
+                    }
+                    _ => execute_cancellable(tool.as_ref(), tool_input.clone(), tool_ctx, &agent.cancel_token).await,
+                }
+            }
+            PermissionDecision::Deny(reason) => {
+                ToolResult::error(format!("Permission denied: {}", reason))
+            }
+        }
+    } else {
+        ToolResult::error(format!("Unknown tool: {}", tool_name))
+    };
+
+    let mut result = result;
+    if result.is_error && result.content.starts_with("Invalid input:") {
+        if let Some(tool) = agent.tools.iter().find(|t| t.name() == tool_name) {
+            result.content.push_str(&input_hint(tool_name, &tool.input_schema(), tool_input));
+        }
+    }
+    result
 }
 
 async fn save_interrupted_response(agent: &Agent, text: &str, thinking: &str) -> Result<()> {
@@ -616,144 +684,97 @@ async fn run_agent_streaming_inner(
                     .collect();
 
 
-                for (tool_id, tool_name, tool_input) in tool_use_blocks {
+                let mut calls = tool_use_blocks.into_iter().peekable();
+                let mut helpers = 0;
+                while let Some(first) = calls.next() {
                     if agent.cancel_token.is_cancelled() {
                         return Err(CerseiError::Cancelled);
                     }
-                    let _ = event_tx
-                        .send(AgentEvent::ToolStart {
-                            name: tool_name.clone(),
-                            id: tool_id.clone(),
-                            input: tool_input.clone(),
-                        })
-                        .await;
-                    agent.emit(AgentEvent::ToolStart {
-                        name: tool_name.clone(),
-                        id: tool_id.clone(),
-                        input: tool_input.clone(),
-                    });
-
-                    let start = Instant::now();
-
-                    // Find the tool
-                    let tool = agent.tools.iter().find(|t| t.name() == tool_name);
-
-                    let result = if let Some(tool) = tool {
-                        // Check permissions
-                        let perm_req = PermissionRequest {
-                            tool_name: tool_name.clone(),
-                            tool_input: tool_input.clone(),
-                            permission_level: tool.permission_level(),
-                            description: format!("Execute tool '{}'", tool_name),
-                            id: tool_id.clone(),
-                            helper: None,
-                        };
-
-                        let decision = agent.permission_policy.check(&perm_req).await;
-
-                        match decision {
-                            PermissionDecision::Allow
-                            | PermissionDecision::AllowOnce
-                            | PermissionDecision::AllowForSession => {
-                                // Fire PreToolUse hooks
-                                let hook_ctx = HookContext {
-                                    event: HookEvent::PreToolUse,
-                                    tool_name: Some(tool_name.clone()),
-                                    tool_input: Some(tool_input.clone()),
-                                    tool_result: None,
-                                    tool_is_error: None,
-                                    turn,
-                                    cumulative_cost_usd: cumulative.cost_usd.unwrap_or(0.0),
-                                    message_count: agent.messages.lock().len(),
-                                };
-                                let hook_action =
-                                    cersei_hooks::run_hooks(&agent.hooks, &hook_ctx).await;
-
-                                match hook_action {
-                                    HookAction::Block(reason) => {
-                                        ToolResult::error(format!("Blocked by hook: {}", reason))
-                                    }
-                                    HookAction::ModifyInput(new_input) => {
-                                        execute_cancellable(tool.as_ref(), new_input, &tool_ctx, &agent.cancel_token).await
-                                    }
-                                    _ => execute_cancellable(tool.as_ref(), tool_input.clone(), &tool_ctx, &agent.cancel_token).await,
+                    // Neighbouring calls of a tool that allows it run together.
+                    // Results are taken in the order of the calls either way.
+                    let at_once = agent.tools.iter().find(|t| t.name() == first.1).map_or(1, |t| t.at_once()).max(1);
+                    let mut group = vec![first];
+                    while at_once > 1 {
+                        let Some(next) = calls.next_if(|next| next.1 == group[0].1) else { break };
+                        group.push(next);
+                    }
+                    let cost = cumulative.cost_usd.unwrap_or(0.0);
+                    let work: Vec<futures::future::BoxFuture<'_, FinishedCall>> = group.into_iter().map(|(id, name, input)| {
+                        helpers += u32::from(name == crate::agent_tool::NAME);
+                        let refused = (helpers > crate::agent_tool::MAX_PER_ANSWER && name == crate::agent_tool::NAME)
+                            .then(|| ToolResult::error(format!("Only {} helpers per answer. Wait for their reports first.", crate::agent_tool::MAX_PER_ANSWER)));
+                        let (event_tx, tool_ctx) = (&event_tx, &tool_ctx);
+                        Box::pin(async move {
+                            let _ = event_tx.send(AgentEvent::ToolStart { name: name.clone(), id: id.clone(), input: input.clone() }).await;
+                            agent.emit(AgentEvent::ToolStart { name: name.clone(), id: id.clone(), input: input.clone() });
+                            let start = Instant::now();
+                            let result = match refused {
+                                Some(result) => result,
+                                None => run_tool(agent, tool_ctx, turn, cost, &id, &name, &input).await,
+                            };
+                            (id, name, input, result, start.elapsed())
+                        }) as futures::future::BoxFuture<'_, FinishedCall>
+                    }).collect();
+                    let mut results = futures::stream::iter(work).buffered(at_once);
+                    while let Some((tool_id, tool_name, tool_input, mut result, duration)) = results.next().await {
+                        // Preserve large non-Bash output for the human viewer before
+                        // applying the independent model excerpt budget.
+                        if result.content.len() > cersei_tools::output::MODEL_OUTPUT_BYTES
+                            && result.metadata.as_ref().and_then(|m| m.get("output_files")).is_none() {
+                            if let Ok(mut capture) = cersei_tools::output::Capture::new() {
+                                if capture.drain(result.content.as_bytes()).await.is_ok() {
+                                    let mut metadata = result.metadata.take().unwrap_or_else(|| serde_json::json!({}));
+                                    if !metadata.is_object() { metadata = serde_json::json!({}); }
+                                    metadata["output_files"] = serde_json::json!([capture.path]);
+                                    metadata["output_bytes"] = serde_json::json!(capture.total);
+                                    metadata["archive_truncated"] = serde_json::json!(capture.total > cersei_tools::output::ARCHIVE_BYTES as u64);
+                                    result.metadata = Some(metadata);
                                 }
                             }
-                            PermissionDecision::Deny(reason) => {
-                                ToolResult::error(format!("Permission denied: {}", reason))
-                            }
                         }
-                    } else {
-                        ToolResult::error(format!("Unknown tool: {}", tool_name))
-                    };
-
-                    let mut result = result;
-                    if result.is_error && result.content.starts_with("Invalid input:") {
-                        if let Some(tool) = agent.tools.iter().find(|t| t.name() == tool_name) {
-                            result.content.push_str(&input_hint(&tool_name, &tool.input_schema(), &tool_input));
+                        // What helpers used counts, though it is not in this context.
+                        if tool_name == crate::agent_tool::NAME {
+                            let used = result.metadata.as_ref().and_then(|m| serde_json::from_value::<Usage>(m.get("helper_usage")?.clone()).ok());
+                            if let Some(used) = used { agent.cumulative_usage.lock().merge(&used); }
                         }
-                    }
-                    // Preserve large non-Bash output for the human viewer before
-                    // applying the independent model excerpt budget.
-                    if result.content.len() > cersei_tools::output::MODEL_OUTPUT_BYTES
-                        && result.metadata.as_ref().and_then(|m| m.get("output_files")).is_none() {
-                        if let Ok(mut capture) = cersei_tools::output::Capture::new() {
-                            if capture.drain(result.content.as_bytes()).await.is_ok() {
-                                let mut metadata = result.metadata.take().unwrap_or_else(|| serde_json::json!({}));
-                                if !metadata.is_object() { metadata = serde_json::json!({}); }
-                                metadata["output_files"] = serde_json::json!([capture.path]);
-                                metadata["output_bytes"] = serde_json::json!(capture.total);
-                                metadata["archive_truncated"] = serde_json::json!(capture.total > cersei_tools::output::ARCHIVE_BYTES as u64);
-                                result.metadata = Some(metadata);
-                            }
-                        }
-                    }
-                    // What helpers used counts, though it is not in this context.
-                    if tool_name == crate::agent_tool::NAME {
-                        let used = result.metadata.as_ref().and_then(|m| serde_json::from_value::<Usage>(m.get("helper_usage")?.clone()).ok());
-                        if let Some(used) = used { agent.cumulative_usage.lock().merge(&used); }
-                    }
-                    result.content = cersei_tools::output::excerpt(&result.content, cersei_tools::output::MODEL_OUTPUT_BYTES);
-                    let duration = start.elapsed();
+                        result.content = cersei_tools::output::excerpt(&result.content, cersei_tools::output::MODEL_OUTPUT_BYTES);
 
-                    agent.messages.lock().push(Message::user_blocks(vec![ContentBlock::ToolResult {
-                        tool_use_id: tool_id.clone(),
-                        content: ToolResultContent::Text(result.content.clone()),
-                        is_error: Some(result.is_error),
-                    }]));
-                    agent.persist_context().await?;
+                        agent.messages.lock().push(Message::user_blocks(vec![ContentBlock::ToolResult {
+                            tool_use_id: tool_id.clone(),
+                            content: ToolResultContent::Text(result.content.clone()),
+                            is_error: Some(result.is_error),
+                        }]));
+                        agent.persist_context().await?;
 
-                    let _ = event_tx
-                        .send(AgentEvent::ToolEnd {
+                        let _ = event_tx
+                            .send(AgentEvent::ToolEnd {
+                                name: tool_name.clone(),
+                                id: tool_id.clone(),
+                                result: result.content.clone(),
+                                metadata: result.metadata.clone(),
+                                is_error: result.is_error,
+                                duration,
+                            })
+                            .await;
+                        agent.emit(AgentEvent::ToolEnd {
                             name: tool_name.clone(),
                             id: tool_id.clone(),
                             result: result.content.clone(),
                             metadata: result.metadata.clone(),
                             is_error: result.is_error,
                             duration,
-                        })
-                        .await;
-                    agent.emit(AgentEvent::ToolEnd {
-                        name: tool_name.clone(),
-                        id: tool_id.clone(),
-                        result: result.content.clone(),
-                        metadata: result.metadata.clone(),
-                        is_error: result.is_error,
-                        duration,
-                    });
+                        });
 
-                    tool_calls.push(ToolCallRecord {
-                        name: tool_name.clone(),
-                        id: tool_id.clone(),
-                        input: tool_input,
-                        result: result.content.clone(),
-                        is_error: result.is_error,
-                        duration,
-                    });
-
-
+                        tool_calls.push(ToolCallRecord {
+                            name: tool_name.clone(),
+                            id: tool_id.clone(),
+                            input: tool_input,
+                            result: result.content.clone(),
+                            is_error: result.is_error,
+                            duration,
+                        });
+                    }
                 }
-
             }
             StopReason::MaxTokens => {
                 // Inject continuation message

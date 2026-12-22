@@ -1,6 +1,6 @@
 # MyCLI 3.2.0: subagents
 
-Status: decided with the user 2026-12-22. Step 1 is done; `subagents` is 0 and in
+Status: decided with the user 2026-12-22. Steps 1 and 2 are done; `subagents` is 0 and in
 no menu until the rest is. Replaces
 `multi-agent-support-plan.md` for now: no teams, messages or crews.
 
@@ -77,7 +77,8 @@ test run, or write a lot. Dense models are expected to gain less; not measured.
 1. Done. Helper in the agent core: policy passed on, limits, cancel, own shell state.
    Test first that a helper can never run a command without the approval the main
    agent would need.
-2. Running several at once, and the queue for questions.
+2. Done. Running several at once, and the queue for questions. After an answer, key
+   presses are ignored for 0.4 s, so a double press cannot answer the next question.
 3. Live blocks, final line, Ctrl+T, replay when a session is resumed.
 4. Setting, `/set`, help, docs.
 5. Measure with Qwen4: does it use helpers for big searches and leave small tasks
