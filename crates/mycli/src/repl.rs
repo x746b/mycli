@@ -854,7 +854,6 @@ async fn build_agent(config: &mut Config, prompts: &crate::prompts::Prompts, ski
     let system_prompt = build_system_prompt(config, prompts, &resolved_model, context_window.unwrap_or_else(|| cersei_agent::compact::context_window_for_model(&resolved_model)));
     let tier = config::resolve_tool_tier(config);
     let mut tools = build_tools(tier, &config.working_dir, skills);
-    let mut tool_names: Vec<String> = tools.iter().map(|t| t.name().to_string()).collect();
     let mut report = Vec::new();
     let mcp_entries = config.mcp_entries();
     let mut mcp_configs = Vec::new();
@@ -917,19 +916,11 @@ async fn build_agent(config: &mut Config, prompts: &crate::prompts::Prompts, ski
     // a local one — and it is offered below the full tier, since the small
     // local models are exactly the ones that cannot answer from memory.
     if is_local && config.web_search && tier != "simple" {
-        tool_names.push("WebSearch".into());
         tools.push(Box::new(crate::web_search::OmlxWebSearch::new(
             &config.base_url,
             api_key,
         )));
     }
-
-    for (name, result) in &report {
-        if let Ok(names) = result {
-            tool_names.push(format!("mcp {name}: {} tools", names.len()));
-        }
-    }
-    eprintln!("  {DIM}tools [{}]: {}\x1b[0m", tier, tool_names.join(", "));
 
     let mut builder = Agent::builder()
         .provider(provider)
@@ -1817,8 +1808,9 @@ async fn rebuild_agent(
             *current_model = resolved.clone();
             *is_first = true;
             eprintln!(
-                "  \x1b[32mSwitched to {resolved}\x1b[0m {DIM}({})\x1b[0m",
-                config.provider
+                "  \x1b[32mSwitched to {resolved}\x1b[0m {DIM}({} · Tools: {})\x1b[0m",
+                config.provider,
+                config::tool_tier_label(config),
             );
             true
         }
@@ -2055,7 +2047,7 @@ pub async fn run(cli: Cli, config: Config) -> anyhow::Result<()> {
         journal
     };
     session.sync(&agent, &config, &current_model)?;
-    eprintln!("  Session: {} ({})", session.snapshot().metadata.name, session.snapshot().metadata.id);
+    eprintln!("  {DIM}Session: {} ({}){RESET}", session.snapshot().metadata.name, session.snapshot().metadata.id);
     render::session_info(&config, &current_model);
     eprintln!("{}", crate::sandbox::summary());
 

@@ -1114,6 +1114,15 @@ pub fn apply_cli_overrides(cli: &Cli, config: &mut Config) -> anyhow::Result<()>
     Ok(())
 }
 
+/// The resolved tool tier as shown to the user.
+pub fn tool_tier_label(config: &Config) -> &'static str {
+    match resolve_tool_tier(config) {
+        "simple" => "Simple",
+        "medium" => "Medium",
+        _ => "Full",
+    }
+}
+
 /// Resolve tool tier. "auto" picks based on whether we're using a cloud provider.
 pub fn resolve_tool_tier(config: &Config) -> &str {
     match config.tool_tier.as_str() {

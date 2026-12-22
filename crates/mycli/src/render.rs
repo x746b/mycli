@@ -513,8 +513,8 @@ fn summarize_result(
 
 // ─── Startup banner ─────────────────────────────────────────────────────────
 
-/// Print the logo. Emitted before the agent is constructed so that provider,
-/// MCP, and tool-tier lines appear underneath it rather than above.
+/// Print the logo. Emitted before the agent is constructed so that provider
+/// and MCP lines appear underneath it rather than above.
 /// Spaces between the logo's descender line and the version. The descender
 /// leaves the right half of that line empty, which is where the version goes —
 /// flush with the logo's own right edge, so it reads as part of the block
@@ -552,23 +552,19 @@ pub fn logo() {
     let _ = io::stderr().flush();
 }
 
-/// Print the session context line and key hints, after the agent is built.
+/// Print the session context line, after the agent is built.
 pub fn session_info(config: &crate::config::Config, model_display: &str) {
     let dir = config.working_dir.display().to_string();
     let cwd = crate::links::path(&ui::short_path(&dir), &dir);
     let mut err = io::stderr();
     let _ = write!(
         err,
-        "  {DIM}{} · {} · tools:{} · max_turns:{} · {}{RESET}\n",
+        "  {} · {} · Tools: {} · max_turns:{} · {}\n",
         config.provider,
         model_display,
-        crate::config::resolve_tool_tier(config),
+        crate::config::tool_tier_label(config),
         config.max_turns,
         cwd,
-    );
-    let _ = write!(
-        err,
-        "  {DIM}ctrl+c interrupt · ctrl+d exit · / commands · ctrl+o thinking · ctrl+t tool output · ctrl+u clear input{RESET}\n"
     );
     let _ = err.flush();
 }

@@ -125,7 +125,7 @@ def main():
             click('○ medium')
             click('Apply and save')
             wait_for('Switched to beta')
-            wait_for('tools [medium]')
+            wait_for('Tools: Medium')
             request = ask('THIRD QUESTION')
             assert request['model'] == 'beta' and 'FIRST QUESTION' not in json.dumps(request['messages'])
             assert 'Edit' in [t['function']['name'] for t in request['tools']]

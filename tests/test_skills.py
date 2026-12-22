@@ -74,7 +74,7 @@ def menu(server, root, env):
 
     tm("new-session", "-d", "-s", "skills", "-x", "140", "-y", "32", shlex.join([str(BINARY)]))
     try:
-        wait("tools [full]")
+        wait("Tools: Full")
         send("/skill")
         wait("Select skill")
         wait("changed [internal]")
