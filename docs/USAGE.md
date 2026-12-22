@@ -551,7 +551,7 @@ Designed to match tool complexity to model capability:
 | Tier | Tools | Best for |
 |------|-------|----------|
 | **simple** | Read, Write, Bash | small models — minimal surface, hard to mess up |
-| **medium** | + Edit, Glob, Grep, WebSearch, TodoWrite, BackgroundStart/List/Output/Stop | 24B+ models — structured tools, edit tolerance helps |
+| **medium** | + Edit, Glob, Grep, WebSearch, TodoWrite, Agent, BackgroundStart/List/Output/Stop | 24B+ models — structured tools, edit tolerance helps |
 | **full** | + WebFetch, Skill, MCP tools | bigger local and cloud models — full power |
 
 **Auto-detection:** local providers default to `medium`; cloud providers default to `full`.
@@ -638,6 +638,35 @@ This is one more short request to the current model, with your conversation and 
 question that is not kept. `suggestions = "auto"` therefore makes it for local models
 only. With `"on"` cloud models are asked too, which costs a little each time; `"off"`
 never asks. Change it in `/settings` or with `/set suggestions auto|on|off`.
+
+### Helper agents
+
+For a job that means reading a lot, such as a search through many files, the model can
+start a helper agent. The helper works in a context of its own and returns a short
+report, so the main conversation stays small:
+
+```
+  ◆ Agent  find all SQL queries in src/  running · 14s · 3 steps
+      ❯ Bash  grep -rn "execute(" src
+      ◇ Read  src/db/users.rs
+  ◆ Agent  check which tests cover them  waiting
+```
+
+Afterwards one line remains; Ctrl+T shows the report. You can also ask for them: "use two
+helper agents ...".
+
+- Helpers have Read, Write and Bash, the same model and a very short system prompt. They
+  see only their job, not the conversation, and cannot start helpers themselves.
+- They run in the same sandbox and ask for the same approvals. The question names the
+  helper, and "don't ask again" counts for all of them.
+- A helper ends after 20 answers of the model, with a report of what it has. One answer of
+  the main agent can start up to 8 helpers. Esc stops all of them.
+- Only the report is saved with the session, not the steps.
+
+`subagents = 2` is how many work at once; 0 turns them off. Change it in `/settings` or
+with `/set subagents off|1-8`. They are offered with medium and full tools, never with
+simple ones. More at once helps when your server batches well or when helpers wait for
+commands; each one needs memory for its own context.
 
 ### To-do list
 

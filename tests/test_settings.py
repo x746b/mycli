@@ -123,6 +123,7 @@ def main():
             click('○ off')  # Set as default
             wait_for('starts a new conversation')
             click('Assistant')
+            wait_for('Helper agents')
             click('○ medium')
             click('Apply and save')
             wait_for('Switched to beta')

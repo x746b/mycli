@@ -18,6 +18,8 @@ One native Rust binary for Linux and macOS. Cloud models work too.
   saved to your config. [More](docs/USAGE.md#settings-menu)
 - **Live.** Code, tables and files appear while the model writes them, thinking folds to one
   line, and longer work comes with a to-do list. [More](docs/USAGE.md#live-output)
+- **Helper agents.** Big searches run in a context of their own and return a short report,
+  with the same sandbox and approvals. [More](docs/USAGE.md#helper-agents)
 - **Finishes your words.** Predictions while you type, learned on your machine from your own
   prompts, and a suggestion for the next prompt. [More](docs/USAGE.md#word-prediction)
 - **Clickable paths.** Files open in your editor at the right line, Markdown opens rendered.

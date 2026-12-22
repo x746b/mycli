@@ -254,9 +254,9 @@ pub struct Config {
     /// because it is one more request), "on" or "off".
     #[serde(default = "default_suggestions")]
     pub suggestions: String,
-    /// Helper agents that may work at once; 0 turns them off. In development:
-    /// off by default and in no menu yet.
-    #[serde(default)]
+    /// Helper agents that may work at once, up to 8; 0 turns them off. Never
+    /// offered on the simple tier.
+    #[serde(default = "default_subagents")]
     pub subagents: u32,
     /// Active persona name from system-prompts.toml.
     #[serde(default = "default_persona")]
@@ -345,6 +345,7 @@ impl Default for OpenConfig {
     }
 }
 
+fn default_subagents() -> u32 { 2 }
 fn default_suggestions() -> String { "auto".into() }
 fn default_persona() -> String {
     "code".into()
@@ -382,7 +383,7 @@ impl Default for Config {
             todos: true,
             predictions: true,
             suggestions: default_suggestions(),
-            subagents: 0,
+            subagents: default_subagents(),
             persona: "code".into(),
             show_thinking: true,
             reasoning_effort: None,

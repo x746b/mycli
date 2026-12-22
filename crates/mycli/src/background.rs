@@ -803,23 +803,28 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let manager = Manager::default();
         let ctx = ToolContext { working_dir: dir.path().to_owned(), ..context() };
-        for (index, timeout) in [(0, 200), (1, 60_000)] {
+        for (index, timeout) in [(0, 800), (1, 60_000)] {
             let job = start(&manager, &ctx,
-                &format!("(sleep 0.5; touch marker{index}) & printf '%s' $!; wait"), timeout);
+                &format!("(sleep 1.6; touch marker{index}) & printf '%s' $!; wait"), timeout);
             wait_output(&job, |s| !s.is_empty()).await;
             let descendant: i32 = job.progress.lock().stdout.text().parse().unwrap();
             if index == 1 { manager.stop(&ctx.session_id, &job.id).await.unwrap(); }
             finished(&job).await;
             assert_eq!(job.snapshot(false)["status"], if index == 0 { "timed_out" } else { "stopped" });
-            // Linux may leave an orphan zombie until PID 1 reaps it. It must
-            // never be a live sleeping process after stop has acknowledged exit.
+            // It has been killed. Linux closes its output just before it marks the
+            // process dead (Z, or X while it is removed), and may leave an orphan
+            // zombie until PID 1 reaps it, so give it a moment to get there.
             #[cfg(target_os = "linux")]
-            if let Ok(stat) = std::fs::read_to_string(format!("/proc/{descendant}/stat")) {
-                // Z is a zombie, X one that is being removed right now.
-                assert!(stat.rsplit_once(") ").unwrap().1.starts_with(['Z', 'X']), "{stat}");
+            {
+                let killed = std::time::Instant::now();
+                while let Ok(stat) = std::fs::read_to_string(format!("/proc/{descendant}/stat")) {
+                    if stat.rsplit_once(") ").is_some_and(|(_, state)| state.starts_with(['Z', 'X'])) { break; }
+                    assert!(killed.elapsed() < Duration::from_millis(500), "still alive: {stat}");
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
             }
         }
-        tokio::time::sleep(Duration::from_millis(600)).await;
+        tokio::time::sleep(Duration::from_millis(1700)).await;
         assert!(!dir.path().join("marker0").exists());
         assert!(!dir.path().join("marker1").exists());
     }

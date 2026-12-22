@@ -24,6 +24,7 @@ api_key = "omlx-xxxxxxxxxxxxxxxxxxxx"
 # context_window = 0      # tokens; 0 = ask the server, else guess from the model name
 # show_thinking = true    # stream model reasoning; Ctrl+O opens or folds it
 # todos = true            # let the model show a to-do list (medium and full tools)
+# subagents = 2           # helper agents that may work at once, 0 to 8; 0 = off
 # predictions = true      # predict the word being typed; local, Tab accepts it
 # suggestions = "auto"    # suggest the next prompt after an answer: auto | on | off;
 #                         # auto = local models only, as it is one more request

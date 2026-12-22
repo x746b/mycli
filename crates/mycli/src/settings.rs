@@ -75,6 +75,7 @@ fn build(facts: &Facts) -> Menu {
         Item::new("persona", "Persona", "The role in the system prompt. Edit the texts in system-prompts.toml. redteam and blueteam also adjust the sandbox.", Value::choice(personas, &config.persona)).resets(),
         Item::new("tools", "Tools", "simple: Read, Write, Bash · medium: + Edit, Glob, Grep, background commands · full: + WebFetch, skills, MCP", Value::choice(pairs([("simple", "simple"), ("medium", "medium"), ("full", "full")]), config::resolve_tool_tier(config))).resets(),
         Item::new("todos", "To-do list", "Let the model show its plan for longer work. Not used with simple tools.", Value::Toggle(config.todos)),
+        Item::new("subagents", "Helper agents", "How many may work at once. The model gives them jobs like big searches and gets a short report. They ask for approval as usual. Not used with simple tools.", Value::choice(helper_choices(config.subagents), &config.subagents.to_string())),
         Item::new("predictions", "Word prediction", "Show the rest of the word you type in grey; Tab accepts it. Learned on this machine from your earlier prompts, nothing is sent.", Value::Toggle(config.predictions)),
         Item::new("suggestions", "Next prompt", "After an answer, suggest what you may ask next; Tab takes it. One more short request to the model. auto: local models only.", Value::choice(pairs([("auto", "auto"), ("on", "on"), ("off", "off")]), &config.suggestions)),
     ];
@@ -119,6 +120,13 @@ fn build(facts: &Facts) -> Menu {
     Menu::new(sections)
 }
 
+/// A value from config.toml that is not among the usual ones stays selectable.
+fn helper_choices(current: u32) -> Vec<(String, String)> {
+    let mut counts = vec![0, 1, 2, 3, 4, 6, 8];
+    if !counts.contains(&current) { counts.push(current); counts.sort(); }
+    counts.into_iter().map(|n| (n.to_string(), if n == 0 { "off".into() } else { n.to_string() })).collect()
+}
+
 fn commands(menu: &Menu, saving: bool, config: &Config) -> Vec<String> {
     let switching = menu.item("model").is_some_and(Item::changed);
     // In menu order, which puts the model first: a switch resets the others.
@@ -137,7 +145,7 @@ fn commands(menu: &Menu, saving: bool, config: &Config) -> Vec<String> {
             "allow" => format!("/sandbox allow {value}"),
             "audit" if value == "off" => "/audit off".into(),
             "audit" => format!("/audit on {value}"),
-            id @ ("max_turns" | "max_tokens" | "web_search" | "todos" | "predictions" | "suggestions" | "network") => format!("/set {id} {value}"),
+            id @ ("max_turns" | "max_tokens" | "web_search" | "todos" | "subagents" | "predictions" | "suggestions" | "network") => format!("/set {id} {value}"),
             id if id.starts_with("mcp:") => format!("/set {id} {value}"),
             _ => return None,
         })
@@ -174,13 +182,14 @@ pub fn set(config: &mut Config, args: &str) -> Result<()> {
         "max_tokens" => config.max_tokens = number(256, 1_000_000)?,
         "web_search" => config.web_search = switch()?,
         "todos" => config.todos = switch()?,
+        "subagents" => config.subagents = if value == "off" { 0 } else { number(0, 8)? },
         "predictions" => config.predictions = switch()?,
         "suggestions" => config.suggestions = match value { "auto" | "on" | "off" => value.into(), _ => bail!("/set suggestions: use auto, on or off") },
         "network" => config.sandbox.network = if value == "auto" { None } else { Some(switch()?) },
         "audit_start" | "links" => bail!("{} is read when mycli starts. Choose \"Apply and save\" in /settings to change it.", if name == "links" { "Clickable paths" } else { "Recording in every session" }),
         _ => {
             let Some(server) = name.strip_prefix("mcp:") else {
-                bail!("Usage: /set max_turns|max_tokens <number> · /set web_search|todos|predictions on|off · /set network|suggestions auto|on|off · /set mcp:<server> on|off");
+                bail!("Usage: /set max_turns|max_tokens <number> · /set web_search|todos|predictions on|off · /set subagents off|1-8 · /set network|suggestions auto|on|off · /set mcp:<server> on|off");
             };
             let on = switch()?;
             match config.mcp_servers.get_mut(server) {
@@ -273,6 +282,7 @@ fn edit(document: &mut DocumentMut, menu: &Menu, config: &Config, only_default: 
             "max_tokens" => ("max_tokens", text.parse::<i64>()?.into()),
             "web_search" => ("web_search", on.into()),
             "todos" => ("todos", on.into()),
+            "subagents" => ("subagents", text.parse::<i64>()?.into()),
             "predictions" => ("predictions", on.into()),
             "suggestions" => ("suggestions", text.into()),
             _ => continue,
@@ -467,8 +477,8 @@ args = ["--token", "SECRET-ARG"]
     #[test]
     fn set_validates() {
         let mut c = config();
-        for good in ["max_turns 50", "web_search off", "todos off", "predictions off", "suggestions off", "network off", "network auto", "mcp:vault off"] { set(&mut c, good).unwrap(); }
-        assert!(c.max_turns == 50 && !c.web_search && !c.todos && !c.predictions && c.suggestions == "off" && c.sandbox.network.is_none() && !c.mcp_servers["vault"].enabled);
-        for bad in ["", "max_turns", "max_turns 0", "web_search maybe", "suggestions maybe", "mcp:none on", "api_key x"] { assert!(set(&mut c, bad).is_err(), "{bad}"); }
+        for good in ["max_turns 50", "web_search off", "todos off", "predictions off", "suggestions off", "subagents 4", "subagents off", "network off", "network auto", "mcp:vault off"] { set(&mut c, good).unwrap(); }
+        assert!(c.max_turns == 50 && !c.web_search && !c.todos && !c.predictions && c.suggestions == "off" && c.subagents == 0 && c.sandbox.network.is_none() && !c.mcp_servers["vault"].enabled);
+        for bad in ["", "max_turns", "max_turns 0", "web_search maybe", "suggestions maybe", "subagents 9", "subagents many", "mcp:none on", "api_key x"] { assert!(set(&mut c, bad).is_err(), "{bad}"); }
     }
 }

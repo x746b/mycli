@@ -1,7 +1,6 @@
 # MyCLI 3.2.0: subagents
 
-Status: decided with the user 2026-12-22. Steps 1 to 3 are done; `subagents` is 0 and in
-no menu until the rest is. Replaces
+Status: decided with the user 2026-12-22. Steps 1 to 4 are done. Replaces
 `multi-agent-support-plan.md` for now: no teams, messages or crews.
 
 ## What it is
@@ -81,7 +80,8 @@ test run, or write a lot. Dense models are expected to gain less; not measured.
 2. Done. Running several at once, and the queue for questions. After an answer, key
    presses are ignored for 0.4 s, so a double press cannot answer the next question.
 3. Done. Live blocks, final line, Ctrl+T, replay when a session is resumed.
-4. Setting, `/set`, help, docs.
+4. Done. Setting, `/set`, help, docs. Benchmark runs get neither helpers nor the
+   to-do list, so that their results stay comparable.
 5. Seen in a trial: asked for two helpers in one answer, Qwen4 started them one after
    the other, in two answers. Improve the tool description.
    Measure with Qwen4: does it use helpers for big searches and leave small tasks

@@ -175,6 +175,7 @@ pub const GROUPS: &[Group] = &[
                 usage!("/set max_tokens <n>", "Tokens per answer"),
                 usage!("/set web_search on|off", "Offer the local server's web search"),
                 usage!("/set todos on|off", "Let the model show a to-do list (medium/full tiers)"),
+                usage!("/set subagents off|1-8", "Helper agents that may work at once (medium/full tiers)"),
                 usage!("/set predictions on|off", "Predict the word being typed (Tab accepts it)"),
                 usage!("/set suggestions auto|on|off", "Suggest the next prompt (auto: local models only)"),
                 usage!("/set network auto|on|off", "Network inside the sandbox"),

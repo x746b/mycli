@@ -86,6 +86,18 @@ def main():
         print('PASS: offered with medium and full tools only, and not when switched off')
 
         configure()
+        config.write_text(config.read_text().replace('subagents = 2\n', ''))
+        load([], jobs=())
+        run('-y')
+        assert 'Agent' in tools(bodies(False)[0]) and '- Agent: ' in bodies(False)[0]['messages'][0]['content'], 'on by default'
+        load([], jobs=())
+        env['MYCLI_BENCH_DISABLE_SKILLS'] = '1'
+        run('-y')
+        del env['MYCLI_BENCH_DISABLE_SKILLS']
+        assert not {'Agent', 'TodoWrite'} & set(tools(bodies(False)[0])), 'benchmarks keep their tools'
+        print('PASS: two at once by default, none in benchmark runs')
+
+        configure()
         load([('Read', {'file_path': 'facts.txt'}), ('Bash', {'command': 'pwd; ls ~/.ssh /etc/shadow 2>&1 | head -3'})])
         run('-y')
         first, last = bodies(True)[0], bodies(True)[-1]
@@ -247,6 +259,16 @@ def main():
             time.sleep(3.2)
             assert not (project / 'ended').exists()
             print('PASS: Esc stops a helper and its command')
+
+            key('C-u')
+            tm('send-keys', '-t', 'main', '-l', '/set subagents off')
+            key('Enter')
+            wait_for(lambda: 'subagents off (conversation kept)' in screen(), 'switched off')
+            load([], jobs=())
+            go()
+            finished()
+            assert 'Agent' not in tools(bodies(False)[0])
+            print('PASS: /set switches helpers off and keeps the conversation')
         finally:
             subprocess.run(['tmux', '-S', socket, 'kill-server'], env=env, stderr=subprocess.DEVNULL)
 

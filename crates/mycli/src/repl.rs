@@ -747,6 +747,9 @@ fn build_system_prompt(config: &Config, prompts: &crate::prompts::Prompts, model
     if config.todos && tier != "simple" {
         prompt.push_str("\n- TodoWrite: show the user a to-do list. For work with four or more steps, write the list first, then send it again each time a step is done. Not for questions or small tasks.\n");
     }
+    if config.subagents > 0 && tier != "simple" {
+        prompt.push_str("\n- Agent: hand a self-contained job to a helper with its own context, when it means reading a lot of which you need only the conclusion. It knows nothing of this conversation. Independent jobs go into the same answer as several Agent calls, so that they run at the same time. Do small tasks yourself.\n");
+    }
     if matches!(tier, "medium" | "full") {
         prompt.push_str("\n# Background commands\nUse BackgroundStart for a long noninteractive command when independent work can continue. Keep its task ID and use BackgroundOutput to check progress and actual exit status before reporting success. Use BackgroundList to recover IDs and BackgroundStop to terminate work. Avoid tight polling. These are shell jobs, not agents; they stop on CLI exit, session switch, or switching to simple tools. Foreground turn cancellation does not stop them.\n");
         if auto_background_bash_enabled() {
@@ -1052,7 +1055,7 @@ async fn build_agent(config: &mut Config, prompts: &crate::prompts::Prompts, ski
     let settings = ModelSettings::new(config, &resolved_model, context_window, effort);
     if config.subagents > 0 && tier != "simple" {
         let (provider, settings, prompt) = (provider.clone(), settings.clone(), helper_prompt(config, &prompts.description(&config.persona)));
-        tools.push(Box::new(cersei_agent::agent_tool::AgentTool::new(HELPER_STEPS, config.subagents as usize, move || {
+        tools.push(Box::new(cersei_agent::agent_tool::AgentTool::new(HELPER_STEPS, config.subagents.min(8) as usize, move || {
             settings.apply(Agent::builder()).shared_provider(provider.clone())
                 .tools(helper_tools()).system_prompt(prompt.clone())
         })));
@@ -2147,6 +2150,11 @@ pub async fn run(cli: Cli, config: Config) -> anyhow::Result<()> {
         }
         Some("/skill paths" | "/skill path") => { println!("{}", skills.path_info()); return Ok(()); }
         _ => {}
+    }
+    if std::env::var_os("MYCLI_BENCH_DISABLE_SKILLS").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        // Benchmark results stay comparable with those from before these tools.
+        config.todos = false;
+        config.subagents = 0;
     }
     crate::memory::initialize()?;
     cersei_tools::sandbox::remove_leftovers();
