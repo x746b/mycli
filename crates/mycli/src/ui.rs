@@ -20,6 +20,14 @@ pub const YELLOW: &str = "\x1b[33m";
 pub const MAGENTA: &str = "\x1b[35m";
 pub const BLUE: &str = "\x1b[34m";
 
+/// What the input line starts with, four columns with its margin.
+pub const PROMPT: &str = " \x1b[36m\x1b[1m›\x1b[0m ";
+
+/// Seconds as `42s` or `3m 05s`.
+pub fn duration(secs: u64) -> String {
+    if secs < 60 { format!("{secs}s") } else { format!("{}m {:02}s", secs / 60, secs % 60) }
+}
+
 // Box drawing
 const TL: char = '╭';
 const TR: char = '╮';

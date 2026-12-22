@@ -8,20 +8,28 @@
 //! Who does that depends on who is using the terminal:
 //! - the line editor redraws itself, through [`before_prompt`], when its input
 //!   has to wrap differently; it ignores any other resize;
-//! - a dialog calls [`redraw`] from its own loop, while it [`hold`]s the screen;
+//! - a full-screen view or a child process [`hold`]s the screen meanwhile;
 //! - otherwise the thread started by [`watch`] does it, with the input line the
 //!   editor last reported.
+//!
+//! While the model works, the last rows are the *live part*: what is being
+//! generated, a clock, and the input line. It is repainted in place. Finished
+//! output is printed above it and then belongs to the terminal's scrollback.
 
 use crate::blocks::Block;
 use crate::status;
 use parking_lot::Mutex;
+use crate::ui::{DIM, RESET};
 use std::collections::VecDeque;
 use std::io::{self, IsTerminal, Write};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Oldest output is dropped beyond this many bytes of text.
 const MAX_BYTES: usize = 4 * 1024 * 1024;
-const TICK: Duration = Duration::from_millis(50);
+/// How often the live part is repainted at most.
+const TICK: Duration = Duration::from_millis(33);
+/// Rows of unfinished output shown at most.
+const LIVE_ROWS: usize = 15;
 
 /// What the line editor has on screen.
 struct Prompt {
@@ -31,6 +39,8 @@ struct Prompt {
     pos: usize,
     /// The thread it reads on.
     thread: usize,
+    /// Blank rows above the frame, which are not part of the transcript.
+    pad: usize,
 }
 
 impl Prompt {
@@ -80,36 +90,56 @@ impl Item {
     fn len(&self) -> usize { self.block.len().max(self.drawn.len()) }
 }
 
+/// The rows below the finished output while the model works.
+struct Live {
+    since: Instant,
+    /// What is being generated.
+    block: Option<Block>,
+    /// A question to the user, instead of the clock.
+    dialog: Option<Block>,
+    /// Typed ahead for the next prompt.
+    typed: String,
+    /// The rows on screen, and the clock they show.
+    painted: Vec<String>,
+    clock: u64,
+    changed: bool,
+}
+
 struct Transcript {
     /// Only an interactive session records and redraws.
     on: bool,
     items: VecDeque<Item>,
     bytes: usize,
     dropped: bool,
-    /// A line that is still being overwritten.
-    live: String,
+    /// A line that is still being overwritten, outside the live part.
+    line: String,
+    live: Option<Live>,
     /// The size everything on screen was laid out for.
     size: (u16, u16),
     holds: usize,
+    /// Blank rows left below the cursor when the live part went away, down to
+    /// where its input line was. The next input line goes to the same row.
+    spare: usize,
     prompt: Option<Prompt>,
     next_id: u64,
 }
 
 static TRANSCRIPT: Mutex<Transcript> = Mutex::new(Transcript {
-    on: false, items: VecDeque::new(), bytes: 0, dropped: false, live: String::new(),
-    size: (0, 0), holds: 0, prompt: None, next_id: 0,
+    on: false, items: VecDeque::new(), bytes: 0, dropped: false, line: String::new(), live: None,
+    size: (0, 0), holds: 0, spare: 0, prompt: None, next_id: 0,
 });
 
+/// Some terminals do not report a size, or report zero.
 fn size() -> (u16, u16) {
-    crossterm::terminal::size().unwrap_or((0, 0))
+    crossterm::terminal::size().ok().filter(|&(cols, rows)| cols > 0 && rows > 0).unwrap_or((80, 24))
 }
 
 impl Transcript {
     fn push(&mut self, block: Block, drawn: String) -> u64 {
         if !self.on { return 0; }
-        if !self.live.is_empty() {
-            let live = std::mem::take(&mut self.live);
-            self.push(Block::Text(live), String::new());
+        if !self.line.is_empty() {
+            let line = std::mem::take(&mut self.line);
+            self.push(Block::Text(line), String::new());
         }
         self.bytes += block.len().max(drawn.len());
         // Many small prints make one line; keep them together.
@@ -125,25 +155,161 @@ impl Transcript {
         self.next_id
     }
 
+    /// Print finished output.
+    fn show(&mut self, text: &str, stderr: bool) {
+        if self.live.is_some() {
+            let text = self.emit(text);
+            write(&mut io::stdout(), &text);
+            return;
+        }
+        if self.spare > 0 {
+            self.spare = self.spare.saturating_sub(place(&crate::ui::strip_ansi(text), (0, 0), size().0.into()).0);
+        }
+        if stderr { write(&mut io::stderr(), text) } else { write(&mut io::stdout(), text) }
+    }
+
     fn resized(&self) -> bool {
         let now = size();
-        self.on && now.0 > 0 && now.1 > 0 && now != self.size
+        self.on && now != self.size
     }
 
     /// Clear everything and draw it for the current size. The cursor ends where
     /// the next output belongs. Also correct in raw mode, hence the \r.
     fn redraw(&mut self) -> String {
         self.size = size();
+        self.spare = 0;
+        if let Some(prompt) = &mut self.prompt { prompt.pad = 0; }
         let width = self.size.0 as usize;
         let mut body = String::new();
         if self.dropped { body.push_str("  … earlier output is no longer kept\n"); }
         for item in &mut self.items { body.push_str(item.text(width)); }
         self.bytes = self.items.iter().map(Item::len).sum();
-        body.push_str(&self.live);
+        body.push_str(&self.line);
+        if self.live.is_some() {
+            // An unfinished last line is part of the live rows.
+            let unfinished = body.split_off(body.rfind('\n').map_or(0, |at| at + 1));
+            let rows = self.live_rows(&unfinished, 0);
+            body.push_str(&rows.join("\n"));
+            if let Some(live) = &mut self.live { live.painted = rows; live.changed = false; }
+        }
         let body = body.replace("\r\n", "\n").replace('\n', "\r\n");
         // 2026: supporting terminals show the result in one step, without flicker.
         format!("\x1b[?2026h\x1b[r\x1b[H\x1b[2J\x1b[3J{}\x1b[H{body}{}\x1b[?2026l", status::region(), status::frame())
     }
+}
+
+impl Transcript {
+    /// Text after the last finished line.
+    fn unfinished(&self) -> String {
+        match self.items.back() {
+            Some(Item { block: Block::Text(text), .. }) => text[text.rfind('\n').map_or(0, |at| at + 1)..].to_string(),
+            _ => String::new(),
+        }
+    }
+
+    /// The live rows for the current size, at least `height` of them so that
+    /// the input line does not jump up when something gets shorter.
+    fn live_rows(&self, unfinished: &str, height: usize) -> Vec<String> {
+        let Some(live) = &self.live else { return Vec::new() };
+        let (cols, rows) = size();
+        let cols = (cols as usize).max(2);
+        // One row stays free, so painting never scrolls live rows away.
+        let room = status::free_rows(rows).saturating_sub(1).max(1);
+
+        let mut dock = Vec::new();
+        match &live.dialog {
+            Some(dialog) => dock.extend(dialog.draw().trim_end_matches('\n').split('\n').map(String::from)),
+            None => {
+                dock.push(String::new());
+                dock.push(format!("  {DIM}working · {}{RESET}", crate::ui::duration(live.since.elapsed().as_secs())));
+            }
+        }
+        dock.push(format!("{DIM}{}{RESET}", "─".repeat(crate::ui::text_width())));
+        dock.push(format!("{}{}", crate::ui::PROMPT, last_columns(&live.typed, cols.saturating_sub(4))));
+        fit_dock(&mut dock, live.dialog.is_some(), room);
+
+        let drawn = live.block.as_ref().map(|block| block.draw().replace("\r\n", "\n")).unwrap_or_default();
+        let mut out: Vec<String> = Vec::new();
+        if !unfinished.is_empty() { out.push(unfinished.to_string()); }
+        out.extend(drawn.trim_end_matches('\n').split('\n').filter(|_| !drawn.is_empty()).map(String::from));
+        let limit = LIVE_ROWS.min(room - dock.len());
+        if out.len() > limit { out.drain(..out.len() - limit); }
+        out.resize((height.min(room)).saturating_sub(dock.len()).max(out.len()), String::new());
+        out.extend(dock);
+        for row in &mut out { *row = crate::ui::truncate(row, cols); }
+        out
+    }
+
+    /// Print finished output above the live part.
+    fn emit(&mut self, text: &str) -> String {
+        let Some(live) = &self.live else { return String::new() };
+        let (cols, old) = (size().0 as usize, live.painted.len());
+        let before = self.unfinished();
+        let text = (before + text).replace("\r\n", "\n");
+        let (done, unfinished) = text.split_at(text.rfind('\n').map_or(0, |at| at + 1));
+        let printed = place(&crate::ui::strip_ansi(done), (0, 0), cols).0;
+        let height = old.max(std::mem::take(&mut self.spare)).saturating_sub(printed);
+        let rows = self.live_rows(unfinished, height);
+        let mut out = String::from("\x1b[?2026h");
+        out.push_str(&erase(old));
+        out.push_str(&done.replace('\n', "\r\n"));
+        out.push_str(&rows.join("\r\n"));
+        out.push_str("\x1b[?2026l");
+        if let Some(live) = &mut self.live { live.painted = rows; live.changed = false; }
+        out
+    }
+
+    /// Bring the live rows up to date; empty when nothing changed.
+    fn paint(&mut self) -> String {
+        let unfinished = self.unfinished();
+        let Some(live) = &mut self.live else { return String::new() };
+        let clock = live.since.elapsed().as_secs();
+        if !live.changed && live.clock == clock { return String::new(); }
+        live.clock = clock;
+        live.changed = false;
+        let old = std::mem::take(&mut live.painted);
+        let rows = self.live_rows(&unfinished, old.len());
+        let mut out = String::new();
+        if rows != old {
+            out.push_str("\x1b[?2026h\r");
+            if old.len() > 1 { out.push_str(&format!("\x1b[{}A", old.len() - 1)); }
+            for (at, row) in rows.iter().enumerate() {
+                if at > 0 { out.push_str("\r\n"); }
+                // Cleared first: after a full row it would erase the last column.
+                if old.get(at) != Some(row) || at + 1 == rows.len() { out.push_str("\x1b[K"); out.push_str(row); }
+            }
+            out.push_str("\x1b[?2026l");
+        }
+        if let Some(live) = &mut self.live { live.painted = rows; }
+        out
+    }
+}
+
+/// In a very small window the input line matters most, unless there is a
+/// question: keys answer it, so it must be visible.
+fn fit_dock(dock: &mut Vec<String>, question: bool, room: usize) {
+    if dock.len() <= room { return; }
+    if question {
+        dock.truncate(dock.len() - 2);
+        dock.drain(..dock.len().saturating_sub(room));
+    } else {
+        dock.drain(..dock.len() - room);
+    }
+}
+
+/// Clear `rows` rows, the last of which has the cursor, and go to the first.
+fn erase(rows: usize) -> String {
+    let mut out = String::from("\r\x1b[K");
+    for _ in 1..rows { out.push_str("\x1b[A\x1b[K"); }
+    out
+}
+
+/// The end of `text` that fits into `cols` columns.
+fn last_columns(text: &str, cols: usize) -> String {
+    let mut used = 0;
+    let kept: Vec<char> = text.chars().rev()
+        .take_while(|c| { used += unicode_width::UnicodeWidthChar::width(*c).unwrap_or(0); used <= cols }).collect();
+    kept.into_iter().rev().collect()
 }
 
 fn write(out: &mut impl Write, text: &str) {
@@ -167,7 +333,7 @@ pub fn stop() {
 /// Print text that needs no layout. Used by the print macros below.
 pub fn print(text: String, stderr: bool) {
     let mut t = TRANSCRIPT.lock();
-    if stderr { write(&mut io::stderr(), &text) } else { write(&mut io::stdout(), &text) }
+    t.show(&text, stderr);
     t.push(Block::Text(text), String::new());
 }
 
@@ -175,7 +341,7 @@ pub fn print(text: String, stderr: bool) {
 pub fn block(block: Block) -> u64 {
     let mut t = TRANSCRIPT.lock();
     let drawn = block.draw();
-    if block.stderr() { write(&mut io::stderr(), &drawn) } else { write(&mut io::stdout(), &drawn) }
+    t.show(&drawn, block.stderr());
     t.push(block, drawn)
 }
 
@@ -183,25 +349,78 @@ pub fn block(block: Block) -> u64 {
 /// `update`. Under one lock, so a redraw sees either both or neither.
 pub fn grow(id: u64, shown: &str, update: impl FnOnce(&mut Block)) {
     let mut t = TRANSCRIPT.lock();
-    write(&mut io::stderr(), shown);
+    let stderr = t.items.iter().rev().find(|item| item.id == id).is_none_or(|item| item.block.stderr());
+    if !shown.is_empty() { t.show(shown, stderr); }
+    let mut added = 0;
     if let Some(item) = t.items.iter_mut().rev().find(|item| item.id == id) {
+        added = item.block.len();
         update(&mut item.block);
+        added = item.block.len() - added;
         item.width = 0;
     }
+    t.bytes += added;
 }
 
 /// Overwrite the current line.
-pub fn live(text: String) {
+pub fn line(text: String) {
     let mut t = TRANSCRIPT.lock();
     write(&mut io::stderr(), &format!("\r\x1b[K{text}"));
-    if t.on { t.live = text; }
+    if t.on { t.line = text; }
 }
+
+/// The model starts to work: show the live part until the result is dropped.
+/// None outside an interactive session.
+pub struct Working(());
+pub fn work() -> Option<Working> {
+    let mut t = TRANSCRIPT.lock();
+    if !t.on { return None; }
+    t.live = Some(Live { since: Instant::now(), block: None, dialog: None, typed: String::new(), painted: Vec::new(), clock: u64::MAX, changed: true });
+    let text = t.emit("");
+    write(&mut io::stdout(), &text);
+    Some(Working(()))
+}
+impl Drop for Working {
+    fn drop(&mut self) {
+        let mut t = TRANSCRIPT.lock();
+        let unfinished = t.unfinished();
+        if let Some(live) = t.live.take() {
+            write(&mut io::stdout(), &format!("{}{unfinished}", erase(live.painted.len())));
+            t.spare = live.painted.len();
+        }
+    }
+}
+
+pub fn working() -> bool {
+    TRANSCRIPT.lock().live.is_some()
+}
+
+fn change(update: impl FnOnce(&mut Live)) {
+    if let Some(live) = &mut TRANSCRIPT.lock().live { update(live); live.changed = true; }
+}
+
+/// Show what is being generated; it is not part of the transcript yet.
+pub fn generating(block: Option<Block>) { change(|live| live.block = block); }
+
+/// Ask something in the live part, or end that. On screen when this returns, so
+/// no key can answer a question that is not visible yet.
+pub fn dialog(block: Option<Block>) {
+    let mut t = TRANSCRIPT.lock();
+    let Some(live) = &mut t.live else { return };
+    live.dialog = block;
+    live.changed = true;
+    let text = t.paint();
+    write(&mut io::stdout(), &text);
+}
+
+/// Show the text typed for the next prompt.
+pub fn typed(text: &str) { change(|live| live.typed = text.into()); }
 
 /// Empty the screen and forget what was on it.
 pub fn clear() {
     let mut t = TRANSCRIPT.lock();
     t.items.clear();
-    t.live.clear();
+    t.spare = 0;
+    t.line.clear();
     (t.bytes, t.dropped) = (0, false);
     write(&mut io::stdout(), "\x1b[2J\x1b[1;1H");
 }
@@ -216,20 +435,30 @@ impl Drop for Hold {
     fn drop(&mut self) { TRANSCRIPT.lock().holds -= 1; }
 }
 
-/// For a dialog's own loop: after a resize, draw the transcript again and
-/// return true. The dialog then draws itself below.
+/// For a dialog outside the live part: after a resize, draw the transcript
+/// again and return true. The dialog then draws itself below.
 pub fn redraw() -> bool {
     let mut t = TRANSCRIPT.lock();
-    if !t.resized() { return false; }
+    if t.live.is_some() || !t.resized() { return false; }
     let text = t.redraw();
     write(&mut io::stdout(), &text);
     true
 }
 
-/// The line editor is about to read, on this thread.
-pub fn prompt_opened(prompt: &str) {
+/// The line editor is about to read, on this thread. `frame` is the rule above
+/// the input line.
+pub fn prompt_opened(prompt: &str, frame: Option<Block>) {
     let thread = nix::sys::pthread::pthread_self() as usize;
-    TRANSCRIPT.lock().prompt = Some(Prompt { prompt: prompt.into(), line: String::new(), pos: 0, thread });
+    let mut t = TRANSCRIPT.lock();
+    let mut pad = 0;
+    if let Some(block) = frame {
+        let drawn = block.draw();
+        let rows = place(&crate::ui::strip_ansi(&drawn), (0, 0), size().0.into()).0 + 1;
+        pad = std::mem::take(&mut t.spare).saturating_sub(rows);
+        write(&mut io::stdout(), &format!("{}{drawn}", "\n".repeat(pad)));
+        t.push(block, drawn);
+    }
+    t.prompt = Some(Prompt { prompt: prompt.into(), line: String::new(), pos: 0, thread, pad });
 }
 
 /// The line or its cursor changed.
@@ -244,7 +473,16 @@ pub fn prompt_edited(line: &str, pos: usize) {
 /// The line editor is done and left `text` on screen.
 pub fn prompt_closed(text: String) {
     let mut t = TRANSCRIPT.lock();
-    t.prompt = None;
+    let pad = t.prompt.take().map_or(0, |prompt| prompt.pad);
+    let (cols, rows) = size();
+    let frame = t.items.back_mut().map(|item| item.text(cols.into()).to_string()).unwrap_or_default();
+    let shown = frame + &text;
+    let used = pad + place(&crate::ui::strip_ansi(&shown), (0, 0), cols.into()).0;
+    // Move the frame up over the blank rows, unless its top has scrolled away.
+    if pad > 0 && used < status::free_rows(rows) {
+        write(&mut io::stdout(), &format!("\x1b[?2026h{}{shown}\x1b[?2026l", erase(used + 1)));
+        t.spare = pad;
+    }
     t.push(Block::Text(text), String::new());
 }
 
@@ -268,7 +506,12 @@ pub fn watch() {
             if std::mem::replace(&mut seen, now) != now { continue; }
             let mut t = TRANSCRIPT.lock();
             if !t.on { return; }
-            if t.holds > 0 || !t.resized() { continue; }
+            if t.holds > 0 { continue; }
+            if !t.resized() {
+                let text = t.paint();
+                if !text.is_empty() { write(&mut io::stdout(), &text); }
+                continue;
+            }
             let mut input = String::new();
             if let Some(prompt) = &t.prompt {
                 // The editor goes first, and must know the new width in any case.
@@ -307,8 +550,8 @@ mod tests {
     use super::*;
 
     fn transcript() -> Transcript {
-        Transcript { on: true, items: VecDeque::new(), bytes: 0, dropped: false, live: String::new(),
-            size: (0, 0), holds: 0, prompt: None, next_id: 0 }
+        Transcript { on: true, items: VecDeque::new(), bytes: 0, dropped: false, line: String::new(), live: None,
+            size: (0, 0), holds: 0, spare: 0, prompt: None, next_id: 0 }
     }
 
     #[test]
@@ -317,9 +560,9 @@ mod tests {
         t.push(Block::Text("one\n".into()), String::new());
         t.push(Block::Error("new layout".into()), "old layout\n".into());
         t.items[1].width = usize::MAX;
-        t.live = "thinking 1".into();
+        t.line = "thinking 1".into();
         t.push(Block::Text("\nthree\r\n".into()), String::new());
-        t.live = "working".into();
+        t.line = "working".into();
         let drawn = crate::ui::strip_ansi(&t.redraw());
         let at = |text| drawn.find(text).unwrap_or_else(|| panic!("no {text:?} in {drawn:?}"));
         assert!(at("one\r\n") < at("new layout") && at("new layout") < at("thinking 1\r\nthree\r\nworking"));
@@ -328,12 +571,36 @@ mod tests {
 
     #[test]
     fn the_input_line_is_drawn_with_the_cursor_in_place() {
-        let prompt = |line: &str, pos| Prompt { prompt: "\x1b[36m›\x1b[0m ".into(), line: line.into(), pos, thread: 0 };
+        let prompt = |line: &str, pos| Prompt { prompt: "\x1b[36m›\x1b[0m ".into(), line: line.into(), pos, thread: 0, pad: 0 };
         assert!(prompt("abc", 3).text(10).ends_with("abc\r\x1b[5C"));
         assert!(prompt("abc", 0).text(10).ends_with("abc\r\x1b[2C"));
         // Two columns of prompt: the line fills row 0 and ends on row 1.
         assert!(prompt("abcdefghij", 1).text(10).ends_with("abcdefghij\x1b[1A\r\x1b[3C"));
         assert!(prompt("abcdefgh", 8).text(10).ends_with("abcdefgh\n\r"));
+    }
+
+    #[test]
+    fn live_rows_keep_the_input_line_last_and_do_not_jump() {
+        let mut t = transcript();
+        t.live = Some(Live { since: Instant::now(), block: Some(Block::Text("a\nb\nc\n".into())), dialog: None,
+            typed: "next".into(), painted: Vec::new(), clock: 0, changed: true });
+        let rows = |t: &Transcript, height| t.live_rows("", height).iter().map(|row| crate::ui::strip_ansi(row)).collect::<Vec<_>>();
+        let first = rows(&t, 0);
+        assert_eq!(first[..5], ["a", "b", "c", "", "  working · 0s"]);
+        assert_eq!(first.last().unwrap(), " › next");
+        t.live.as_mut().unwrap().block = None;
+        let shorter = rows(&t, first.len());
+        assert_eq!((shorter.len(), shorter.last()), (first.len(), first.last()));
+        t.live.as_mut().unwrap().block = Some(Block::Text((0..99).map(|n| format!("{n}\n")).collect()));
+        let long = rows(&t, 0);
+        assert!(long.len() <= LIVE_ROWS + 4 && long.contains(&"98".to_string()) && !long.contains(&"1".to_string()));
+        let dock = |question, room| {
+            let mut dock: Vec<String> = ["question", "rule", "input"].map(String::from).into();
+            fit_dock(&mut dock, question, room);
+            dock.join(" ")
+        };
+        assert_eq!([dock(true, 1), dock(true, 2), dock(false, 1), dock(true, 3)], ["question", "question", "input", "question rule input"]);
+        assert_eq!(last_columns("ab漢字", 3), "字");
     }
 
     #[test]

@@ -80,34 +80,68 @@ fn fence_close(line: &str, marker: char, count: usize) -> bool {
 }
 
 fn render_code(code: &str, language: &str, width: usize) -> String {
-    use std::sync::LazyLock;
-    use syntect::{easy::HighlightLines, highlighting::ThemeSet, parsing::SyntaxSet};
-    use unicode_width::UnicodeWidthChar;
-    static SYNTAXES: LazyLock<SyntaxSet> = LazyLock::new(SyntaxSet::load_defaults_newlines);
-    static THEMES: LazyLock<ThemeSet> = LazyLock::new(ThemeSet::load_defaults);
-    let language = language.to_ascii_lowercase();
-    let token = match language.as_str() {
-        "bash" | "shell" | "zsh" => "sh", "python3" => "py", "javascript" => "js",
-        "c++" => "cpp", "csharp" => "cs", _ => &language,
-    };
-    let syntax = SYNTAXES.find_syntax_by_token(token).unwrap_or_else(|| SYNTAXES.find_syntax_plain_text());
-    let mut highlight = HighlightLines::new(syntax, &THEMES.themes["base16-ocean.dark"]);
-    let color = std::env::var_os("NO_COLOR").is_none() && std::env::var("TERM").as_deref() != Ok("dumb");
-    let inner = width.saturating_sub(4).max(2);
-    let label = crate::ui::truncate(&language.chars().filter(|c| !c.is_control()).collect::<String>(), inner.saturating_sub(1));
-    let mut out = if label.is_empty() {
-        format!("╭{}╮\n", "─".repeat(inner + 2))
-    } else {
-        format!("╭─ {} {}╮\n", label, "─".repeat(inner.saturating_sub(crate::ui::display_width(&label) + 1)))
-    };
-    // Code never passes through math/table repair. Only terminal controls are escaped.
-    let code: String = code.chars().map(|c| if c.is_control() && c != '\n' && c != '\t' { '�' } else { c }).collect();
-    for line in code.split_inclusive('\n') {
-        out.push_str("│ ");
+    let mut view = Code::new(language);
+    let mut out = view.top(width);
+    for line in code.split_inclusive('\n') { out.push_str(&view.line(line, width)); }
+    out.push_str(&view.bottom(width));
+    out
+}
+
+static SYNTAXES: std::sync::LazyLock<syntect::parsing::SyntaxSet> = std::sync::LazyLock::new(syntect::parsing::SyntaxSet::load_defaults_newlines);
+static THEMES: std::sync::LazyLock<syntect::highlighting::ThemeSet> = std::sync::LazyLock::new(syntect::highlighting::ThemeSet::load_defaults);
+static HIGHLIGHTER: std::sync::LazyLock<syntect::highlighting::Highlighter<'static>> =
+    std::sync::LazyLock::new(|| syntect::highlighting::Highlighter::new(&THEMES.themes["base16-ocean.dark"]));
+
+/// A code block drawn one line at a time, so it can be shown while it arrives.
+#[derive(Clone)]
+pub struct Code {
+    label: String,
+    parse: syntect::parsing::ParseState,
+    state: syntect::highlighting::HighlightState,
+}
+
+impl Code {
+    pub fn new(language: &str) -> Self {
+        let language = language.to_ascii_lowercase();
+        let token = match language.as_str() {
+            "bash" | "shell" | "zsh" => "sh", "python3" => "py", "javascript" => "js",
+            "c++" => "cpp", "csharp" => "cs", _ => &language,
+        };
+        let syntax = SYNTAXES.find_syntax_by_token(token).unwrap_or_else(|| SYNTAXES.find_syntax_plain_text());
+        Self {
+            label: language.chars().filter(|c| !c.is_control()).collect(),
+            parse: syntect::parsing::ParseState::new(syntax),
+            state: syntect::highlighting::HighlightState::new(&HIGHLIGHTER, syntect::parsing::ScopeStack::new()),
+        }
+    }
+
+    fn inner(width: usize) -> usize { width.saturating_sub(4).max(2) }
+
+    pub fn top(&self, width: usize) -> String {
+        let inner = Self::inner(width);
+        let label = crate::ui::truncate(&self.label, inner.saturating_sub(1));
+        if label.is_empty() {
+            format!("╭{}╮\n", "─".repeat(inner + 2))
+        } else {
+            format!("╭─ {} {}╮\n", label, "─".repeat(inner.saturating_sub(crate::ui::display_width(&label) + 1)))
+        }
+    }
+
+    pub fn bottom(&self, width: usize) -> String {
+        format!("╰{}╯\n", "─".repeat(Self::inner(width) + 2))
+    }
+
+    /// The rows of the next line. Code never passes through math or table
+    /// repair; only terminal controls are escaped.
+    pub fn line(&mut self, line: &str, width: usize) -> String {
+        use unicode_width::UnicodeWidthChar;
+        let inner = Self::inner(width);
+        let color = std::env::var_os("NO_COLOR").is_none() && std::env::var("TERM").as_deref() != Ok("dumb");
+        let line: String = line.chars().map(|c| if c.is_control() && c != '\n' && c != '\t' { '�' } else { c }).collect();
+        let ops = self.parse.parse_line(&line, &SYNTAXES).unwrap_or_default();
+        let ranges: Vec<_> = syntect::highlighting::HighlightIterator::new(&mut self.state, &ops, &line, &HIGHLIGHTER).collect();
+        let mut out = String::from("│ ");
         let mut column = 0;
-        let ranges = highlight.highlight_line(line, &SYNTAXES).unwrap_or_default();
-        let fallback = [(syntect::highlighting::Style::default(), line)];
-        let ranges = if ranges.is_empty() { &fallback[..] } else { &ranges[..] };
         for (style, text) in ranges {
             let fg = style.foreground;
             let ansi = if color { format!("\x1b[38;2;{};{};{}m", fg.r, fg.g, fg.b) } else { String::new() };
@@ -127,9 +161,22 @@ fn render_code(code: &str, language: &str, width: usize) -> String {
         }
         if color { out.push_str("\x1b[0m"); }
         out.push_str(&format!("{} │\n", " ".repeat(inner.saturating_sub(column))));
+        out
     }
-    out.push_str(&format!("╰{}╯\n", "─".repeat(inner + 2)));
-    out
+}
+
+/// The marker, its length and the language, when `line` opens a code block.
+pub fn opens_code(line: &str) -> Option<(char, usize, String)> {
+    fence_open(line).map(|(marker, count, language)| (marker, count, language.to_string()))
+}
+
+pub fn closes_code(line: &str, marker: char, count: usize) -> bool {
+    fence_close(line, marker, count)
+}
+
+/// Is the end of `text` a table that may still grow?
+pub fn ends_in_table(text: &str) -> bool {
+    text.lines().last().is_some_and(looks_like_row)
 }
 
 fn render_prose(text: &str, width: usize) -> String {

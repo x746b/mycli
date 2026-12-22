@@ -108,8 +108,8 @@ Each step is a commit that works and passes all tests.
    screenshot 2): the first line is wrapped without counting the `● ` marker, so
    it can fill the last column. The new layout indents the whole answer by two
    columns and counts them.
-1. **Blocks.** Move drawing into `blocks.rs`; output stays identical to 2.8.0.
-2. **Live part and dock**, with streaming code and tables.
+1. **Blocks.** Done. Move drawing into `blocks.rs`; output stays identical to 2.8.0.
+2. **Live part and dock**, with streaming code and tables. Done.
 3. **Live tool input**, approval inside the block.
    With oMLX, which sends calls in one piece: a "working · 12s" clock.
 4. **Thinking** folds; empty thinking blocks are not shown.

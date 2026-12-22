@@ -87,6 +87,8 @@ pub struct Renderer {
     think_line: String,
     /// Reasoning from the most recent completed block.
     last_thinking: String,
+    /// The code block being streamed, and its fence.
+    code: Option<StreamedCode>,
     /// Set once per turn, so the assistant's first text block gets a marker.
     text_block_open: bool,
     /// Non-blank reasoning lines emitted in the current block.
@@ -109,6 +111,13 @@ pub struct Renderer {
     pub tool_start_seq: Option<&'static AtomicU64>,
 }
 
+struct StreamedCode {
+    item: u64,
+    view: markdown::Code,
+    marker: char,
+    count: usize,
+}
+
 impl Renderer {
     pub fn new() -> Self {
         Self {
@@ -119,6 +128,7 @@ impl Renderer {
             think_item: 0,
             think_line: String::new(),
             last_thinking: String::new(),
+            code: None,
             text_block_open: false,
             think_emitted: 0,
             think_pending_blank: false,
@@ -151,6 +161,7 @@ impl Renderer {
             return;
         }
         self.buffer.push_str(delta);
+        if transcript::working() && !raw_mode() { return self.stream_text(); }
         // Flush only what markdown can lay out correctly without the rest —
         // prose streams line by line, tables and code fences wait for their
         // closing line. See `markdown::safe_prefix_len`.
@@ -164,6 +175,53 @@ impl Renderer {
             self.buffer.drain(..cut);
             self.print_markdown(&to_flush);
         }
+    }
+
+    /// With a live part: print what is final, show the rest as it stands. Code
+    /// is final line by line, so a block of any length streams.
+    fn stream_text(&mut self) {
+        loop {
+            if let Some(mut code) = self.code.take() {
+                let Some(end) = self.buffer.find('\n') else { self.code = Some(code); break };
+                let line: String = self.buffer.drain(..=end).collect();
+                let width = ui::wrap_width();
+                if markdown::closes_code(&line, code.marker, code.count) {
+                    transcript::grow(code.item, &code.view.bottom(width), |block| {
+                        if let Block::Code { closed, .. } = block { *closed = true; }
+                    });
+                } else {
+                    let shown = code.view.line(&line, width);
+                    transcript::grow(code.item, &shown, |block| {
+                        if let Block::Code { text, .. } = block { text.push_str(&line); }
+                    });
+                    self.code = Some(code);
+                }
+                continue;
+            }
+            let cut = markdown::safe_prefix_len(&self.buffer);
+            if cut > 0 {
+                let done: String = self.buffer.drain(..cut).collect();
+                self.print_markdown(&done);
+            }
+            let Some(end) = self.buffer.find('\n') else { break };
+            let Some((marker, count, language)) = markdown::opens_code(&self.buffer[..=end]) else { break };
+            self.buffer.drain(..=end);
+            let first = !std::mem::replace(&mut self.text_block_open, true);
+            let view = markdown::Code::new(&language);
+            let item = transcript::block(Block::Code { language, text: String::new(), first, closed: false });
+            self.code = Some(StreamedCode { item, view, marker, count });
+        }
+        let unfinished = match &self.code {
+            Some(code) if !self.buffer.is_empty() => Some(Block::Text(code.view.clone().line(&self.buffer, ui::wrap_width()))),
+            Some(_) => None,
+            // Half a table row would only make the columns jump.
+            None => {
+                let end = self.buffer.rfind('\n').map_or(0, |at| at + 1);
+                let text = if markdown::ends_in_table(&self.buffer[..end]) { &self.buffer[..end] } else { &self.buffer[..] };
+                (!text.trim().is_empty()).then(|| Block::Answer { text: text.into(), first: !self.text_block_open })
+            }
+        };
+        transcript::generating(unfinished);
     }
 
     /// Is this delta blank padding that arrived before any real content?
@@ -258,7 +316,8 @@ impl Renderer {
     /// still sees that the model is working.
     fn draw_collapsed_thinking(&self) {
         let chars = self.think_text.chars().count();
-        transcript::live(format!("  {DIM}{ITALIC}✻ Thinking… {chars} chars · ctrl+o to show{RESET}"));
+        let text = format!("  {DIM}{ITALIC}✻ Thinking… {chars} chars · ctrl+o to show{RESET}");
+        if transcript::working() { transcript::generating(Some(Block::Text(text))) } else { transcript::line(text) }
     }
 
     fn end_thinking(&mut self) {
@@ -273,6 +332,10 @@ impl Renderer {
             self.think_pending_blank = false;
         } else if !raw_mode() {
             self.think_line.clear();
+            if transcript::working() {
+                let chars = self.think_text.chars().count();
+                eprint!("  {DIM}{ITALIC}✻ Thinking… {chars} chars · ctrl+o to show{RESET}");
+            }
             eprintln!();
         }
         self.last_thinking = std::mem::take(&mut self.think_text);
@@ -343,6 +406,17 @@ impl Renderer {
     // ─── Lifecycle ──────────────────────────────────────────────────────────
 
     fn flush_text_buffer(&mut self) {
+        transcript::generating(None);
+        if let Some(mut code) = self.code.take() {
+            // The model stopped inside the block; close it as it is.
+            let rest = std::mem::take(&mut self.buffer);
+            let width = ui::wrap_width();
+            let mut shown = if rest.is_empty() { String::new() } else { code.view.line(&rest, width) };
+            shown.push_str(&code.view.bottom(width));
+            transcript::grow(code.item, &shown, |block| {
+                if let Block::Code { text, closed, .. } = block { text.push_str(&rest); *closed = true; }
+            });
+        }
         if !self.buffer.is_empty() {
             let remaining = std::mem::take(&mut self.buffer);
             self.print_markdown(&remaining);

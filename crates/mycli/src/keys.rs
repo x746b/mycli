@@ -178,8 +178,11 @@ fn type_ahead(code: crossterm::event::KeyCode, modifiers: crossterm::event::KeyM
             if buf.len() < TYPEAHEAD_CAP { buf.push(c); }
         }
         KeyCode::Backspace => { buf.pop(); }
-        _ => {}
+        _ => return,
     }
+    let text = buf.clone();
+    drop(buf);
+    crate::transcript::typed(&text);
 }
 
 /// Move keys that were already typed into the type-ahead buffer.

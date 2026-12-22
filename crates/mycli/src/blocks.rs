@@ -23,6 +23,10 @@ pub enum Block {
     Rule { gap: bool },
     /// Markdown from the model; `first` opens the answer with its marker.
     Answer { text: String, first: bool },
+    /// A code block that arrives line by line.
+    Code { language: String, text: String, first: bool, closed: bool },
+    /// Answers to choose from, and which is selected.
+    Choice { labels: Vec<&'static str>, selected: usize },
     /// Reasoning, which grows while it streams.
     Thinking { title: bool, text: String },
     /// Reasoning printed again on request.
@@ -59,18 +63,18 @@ impl Block {
     /// Only the answer and the input frame go to stdout, so a pipe gets just
     /// what the model said.
     pub fn stderr(&self) -> bool {
-        !matches!(self, Block::Answer { .. } | Block::Rule { .. })
+        !matches!(self, Block::Answer { .. } | Block::Code { .. } | Block::Rule { .. })
     }
 
     /// Roughly how much memory the content takes.
     pub fn len(&self) -> usize {
         match self {
             Block::Text(text) | Block::Recall(text) | Block::Error(text)
-            | Block::Answer { text, .. } | Block::Thinking { text, .. } => text.len(),
+            | Block::Answer { text, .. } | Block::Code { text, .. } | Block::Thinking { text, .. } => text.len(),
             Block::ToolCall { summary, input, .. } => summary.len() + input.as_ref().map_or(0, String::len),
             Block::ToolResult { lines, .. } => lines.iter().map(String::len).sum(),
             Block::Approval(request) => request.tool_input.to_string().len(),
-            Block::Rule { .. } => 0,
+            Block::Rule { .. } | Block::Choice { .. } => 0,
         }
     }
 
@@ -79,6 +83,16 @@ impl Block {
             Block::Text(text) => text.clone(),
             Block::Rule { gap } => format!("{}{DIM}{}{RESET}\n", if *gap { "\n" } else { "" }, "─".repeat(ui::text_width())),
             Block::Answer { text, first } => draw_answer(text, *first),
+            Block::Code { language, text, first, closed } => {
+                let width = ui::wrap_width();
+                let mut view = crate::markdown::Code::new(language);
+                let mut out = if *first { format!("\n{ACCENT}●{RESET}\n") } else { String::new() };
+                out.push_str(&view.top(width));
+                for line in text.split_inclusive('\n') { out.push_str(&view.line(line, width)); }
+                if *closed { out.push_str(&view.bottom(width)); }
+                out
+            }
+            Block::Choice { labels, selected } => draw_choice(labels, *selected),
             Block::Thinking { title, text } => {
                 let title = if *title { format!("  {DIM}{ITALIC}✻ Thinking{RESET}\n") } else { String::new() };
                 format!("\n{title}{}", thinking_rows(text, thinking_width()))
@@ -218,6 +232,17 @@ fn draw_approval(request: &PermissionRequest) -> String {
     panel.blank();
     panel.row(format!("{DIM}{verb} · approval required{RESET}"));
     format!("\r\n{}", panel.render())
+}
+
+fn draw_choice(labels: &[&str], selected: usize) -> String {
+    let mut out = String::from("  ");
+    for (at, label) in labels.iter().enumerate() {
+        out.push_str(&if at == selected { format!(" \x1b[7m {label} \x1b[0m") } else { format!(" {DIM} {label} {RESET}") });
+    }
+    // The line is redrawn in place, so it must never wrap.
+    let hint = "   ←→ move · enter confirm · esc deny";
+    if ui::display_width(&out) + ui::display_width(hint) < ui::term_width() { out.push_str(&format!("{DIM}{hint}{RESET}")); }
+    out
 }
 
 #[cfg(test)]

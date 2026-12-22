@@ -353,6 +353,12 @@ pub fn draw() {
     let _ = err.flush();
 }
 
+/// Rows above the footer in a terminal of `rows` rows.
+pub fn free_rows(rows: u16) -> usize {
+    let footer = if rows >= FOOTER_ROWS + 2 && STATE.lock().enabled { FOOTER_ROWS } else { 0 };
+    rows.saturating_sub(footer).into()
+}
+
 /// The footer as [`draw`] prints it; empty when there is none.
 pub fn frame() -> String {
     let state = STATE.lock();
