@@ -48,6 +48,11 @@ def sandbox_dirs():
     return set(Path('/var/tmp').glob('mycli-sandbox-*'))
 
 
+def abandoned():
+    """Directories whose process is gone; other sessions and tests may be running."""
+    return {path for path in sandbox_dirs() if not Path('/proc', path.name.split('-')[2]).exists()}
+
+
 def main():
     server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), API)
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -219,7 +224,7 @@ web_search=false
             process.send_signal(sig)
             process.wait(10)
         run([bash('true')])
-        assert not sandbox_dirs() - before, sandbox_dirs()
+        assert not abandoned() - before, abandoned()
         print('PASS: private directories are removed after exit, hangup and kill')
 
         # The same without a sandbox, where captured output is under /tmp.

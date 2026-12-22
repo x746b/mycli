@@ -379,6 +379,10 @@ fn draw_approval(request: &PermissionRequest) -> String {
         panel.row(row);
     }
     panel.blank();
+    if let Some(helper) = &request.helper {
+        let helper = crate::output_view::safe_text(helper).split_whitespace().collect::<Vec<_>>().join(" ");
+        panel.row(format!("{DIM}asked by the helper: {RESET}{helper}"));
+    }
     panel.row(format!("{DIM}{verb} · approval required{RESET}"));
     format!("\r\n{}", panel.render())
 }

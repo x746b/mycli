@@ -382,6 +382,9 @@ async fn run_agent_streaming_inner(
         mcp_manager: agent.mcp_manager.clone(),
         extensions: cersei_tools::Extensions::default(),
     };
+    tool_ctx.extensions.insert(crate::agent_tool::CallerReasoning {
+        effort: agent.reasoning_effort.clone(), thinking: agent.thinking_enabled,
+    });
 
     // Agentic loop
     loop {
@@ -643,6 +646,7 @@ async fn run_agent_streaming_inner(
                             permission_level: tool.permission_level(),
                             description: format!("Execute tool '{}'", tool_name),
                             id: tool_id.clone(),
+                            helper: None,
                         };
 
                         let decision = agent.permission_policy.check(&perm_req).await;
@@ -703,6 +707,11 @@ async fn run_agent_streaming_inner(
                                 result.metadata = Some(metadata);
                             }
                         }
+                    }
+                    // What helpers used counts, though it is not in this context.
+                    if tool_name == crate::agent_tool::NAME {
+                        let used = result.metadata.as_ref().and_then(|m| serde_json::from_value::<Usage>(m.get("helper_usage")?.clone()).ok());
+                        if let Some(used) = used { agent.cumulative_usage.lock().merge(&used); }
                     }
                     result.content = cersei_tools::output::excerpt(&result.content, cersei_tools::output::MODEL_OUTPUT_BYTES);
                     let duration = start.elapsed();

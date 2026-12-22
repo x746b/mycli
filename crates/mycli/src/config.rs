@@ -254,6 +254,10 @@ pub struct Config {
     /// because it is one more request), "on" or "off".
     #[serde(default = "default_suggestions")]
     pub suggestions: String,
+    /// Helper agents that may work at once; 0 turns them off. In development:
+    /// off by default and in no menu yet.
+    #[serde(default)]
+    pub subagents: u32,
     /// Active persona name from system-prompts.toml.
     #[serde(default = "default_persona")]
     pub persona: String,
@@ -378,6 +382,7 @@ impl Default for Config {
             todos: true,
             predictions: true,
             suggestions: default_suggestions(),
+            subagents: 0,
             persona: "code".into(),
             show_thinking: true,
             reasoning_effort: None,
@@ -990,6 +995,7 @@ fn merge(base: &mut Config, overlay: Config) {
     if !overlay.web_search { base.web_search = false; }
     if !overlay.todos { base.todos = false; }
     if !overlay.predictions { base.predictions = false; }
+    if overlay.subagents != defaults.subagents { base.subagents = overlay.subagents; }
     if overlay.suggestions != defaults.suggestions { base.suggestions = overlay.suggestions; }
     if overlay.temperature.is_some() { base.temperature = overlay.temperature; }
     if overlay.top_p.is_some() { base.top_p = overlay.top_p; }

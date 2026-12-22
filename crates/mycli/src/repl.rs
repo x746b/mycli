@@ -141,7 +141,8 @@ impl InteractivePermissions {
             return PermissionDecision::Allow;
         }
 
-        self.await_renderer();
+        // A helper's calls are not announced to the renderer one by one.
+        if request.helper.is_none() { self.await_renderer(); }
         PERMISSION_ACTIVE.store(true, Ordering::SeqCst);
         let decision = permission_prompt(request, !escape);
         PERMISSION_ACTIVE.store(false, Ordering::SeqCst);
@@ -844,6 +845,76 @@ fn apply_reasoning_preset(config: &mut Config, model: &str) {
     }
 }
 
+/// Steps a helper agent may take for one job.
+const HELPER_STEPS: u32 = 20;
+
+/// The simple tier. Its Bash never leaves a command running in the background.
+fn helper_tools() -> Vec<Box<dyn cersei_tools::Tool>> {
+    vec![Box::new(cersei_tools::file_read::FileReadTool), Box::new(cersei_tools::file_write::FileWriteTool), bash_tool("simple", false)]
+}
+
+/// Everything a helper is told besides its job. Short on purpose: it is read
+/// again for every helper.
+fn helper_prompt(config: &Config, field: &str) -> String {
+    // Without the persona a helper would not know what kind of work this is.
+    let field = match config.persona.as_str() {
+        _ if field.is_empty() => String::new(),
+        "redteam" => format!("\nField: {field}. The user is authorized to test the systems in the job."),
+        _ => format!("\nField: {field}."),
+    };
+    format!("You are a helper working on one job for another agent. You see only this job, not the conversation. \
+Do exactly what it asks, nothing else. Use Read, Write and Bash. Finish with a short report: what you found or changed, \
+with file paths and line numbers. Say what you could not do.\n{field}\nOS: {}\nWorking directory: {}\n",
+        std::env::consts::OS, config.working_dir.display())
+}
+
+/// What an agent and its helpers have in common: the model and how to run it.
+#[derive(Clone)]
+struct ModelSettings {
+    model: String,
+    max_tokens: u32,
+    window: Option<u64>,
+    temperature: Option<f32>,
+    top_p: Option<f32>,
+    min_p: Option<f32>,
+    effort: Option<String>,
+    thinking: Option<bool>,
+    dir: PathBuf,
+}
+
+impl ModelSettings {
+    fn new(config: &Config, model: &str, window: Option<u64>, effort: Option<&str>) -> Self {
+        // Starting with thinking off means off at the model level too, where the
+        // provider can do that — otherwise the model still pays to reason and the
+        // output is merely discarded.
+        let thinking = if is_local_provider(config) {
+            config.thinking.or((!config.show_thinking).then_some(false))
+        } else {
+            None
+        };
+        // Qwen4-style models switch thinking through the effort and reject a
+        // conflicting enable_thinking, so they get only the effort.
+        let via_effort = config.thinking_via_effort(model);
+        let effort = if via_effort && thinking == Some(false) { Some("off") } else { effort };
+        Self {
+            model: model.into(), max_tokens: config.max_tokens, window, temperature: config.temperature,
+            top_p: config.top_p, min_p: config.min_p, effort: effort.map(Into::into),
+            thinking: thinking.filter(|_| !via_effort), dir: config.working_dir.clone(),
+        }
+    }
+
+    fn apply(&self, builder: cersei::AgentBuilder) -> cersei::AgentBuilder {
+        let mut builder = builder.model(&self.model).max_tokens(self.max_tokens).auto_compact(true).working_dir(&self.dir);
+        if let Some(value) = self.window { builder = builder.context_window(value); }
+        if let Some(value) = self.temperature { builder = builder.temperature(value); }
+        if let Some(value) = self.top_p { builder = builder.top_p(value); }
+        if let Some(value) = self.min_p { builder = builder.min_p(value); }
+        if let Some(value) = &self.effort { builder = builder.reasoning_effort(value); }
+        if let Some(value) = self.thinking { builder = builder.thinking(value); }
+        builder
+    }
+}
+
 async fn build_agent(config: &mut Config, prompts: &crate::prompts::Prompts, skills: &crate::skills::Skills, cancel_token: CancellationToken) -> anyhow::Result<(Agent, String)> {
     let (provider, resolved_model) = build_provider(config)?;
     apply_reasoning_preset(config, &resolved_model);
@@ -946,44 +1017,23 @@ async fn build_agent(config: &mut Config, prompts: &crate::prompts::Prompts, ski
         )));
     }
 
-    let mut builder = Agent::builder()
-        .provider(provider)
+    let provider: Arc<dyn cersei_provider::Provider> = Arc::new(provider);
+    let settings = ModelSettings::new(config, &resolved_model, context_window, effort);
+    if config.subagents > 0 && tier != "simple" {
+        let (provider, settings, prompt) = (provider.clone(), settings.clone(), helper_prompt(config, &prompts.description(&config.persona)));
+        tools.push(Box::new(cersei_agent::agent_tool::AgentTool::new(HELPER_STEPS, move || {
+            settings.apply(Agent::builder()).shared_provider(provider.clone())
+                .tools(helper_tools()).system_prompt(prompt.clone())
+        })));
+    }
+
+    let mut builder = settings.apply(Agent::builder())
+        .shared_provider(provider)
         .tools(tools)
         .system_prompt(system_prompt)
         .max_turns(config.max_turns)
-        .max_tokens(config.max_tokens)
-        .auto_compact(true)
         .enable_broadcast(256)
-        .cancel_token(cancel_token)
-        .working_dir(&config.working_dir)
-        .model(&resolved_model);
-
-    if let Some(tokens) = context_window {
-        builder = builder.context_window(tokens);
-    }
-    if let Some(temperature) = config.temperature {
-        builder = builder.temperature(temperature);
-    }
-    if let Some(value) = config.top_p { builder = builder.top_p(value); }
-    if let Some(value) = config.min_p { builder = builder.min_p(value); }
-    // Starting with thinking off means off at the model level too, where the
-    // provider can do that — otherwise the model still pays to reason and the
-    // output is merely discarded.
-    let thinking = if is_local_provider(config) {
-        config.thinking.or((!config.show_thinking).then_some(false))
-    } else {
-        None
-    };
-    // Qwen4-style models switch thinking through the effort and reject a
-    // conflicting enable_thinking, so they get only the effort.
-    let via_effort = config.thinking_via_effort(&resolved_model);
-    let effort = if via_effort && thinking == Some(false) { Some("off") } else { effort };
-    if let Some(effort) = effort {
-        builder = builder.reasoning_effort(effort);
-    }
-    if let (Some(on), false) = (thinking, via_effort) {
-        builder = builder.thinking(on);
-    }
+        .cancel_token(cancel_token);
 
     if config.auto_approve {
         builder = builder.permission_policy(AutoApprove);

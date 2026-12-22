@@ -370,7 +370,7 @@ impl Agent {
 // ─── Agent builder ───────────────────────────────────────────────────────────
 
 pub struct AgentBuilder {
-    provider: Option<Box<dyn Provider>>,
+    provider: Option<Arc<dyn Provider>>,
     tools: Vec<Box<dyn Tool>>,
     system_prompt: Option<String>,
     append_system_prompt: Option<String>,
@@ -437,7 +437,13 @@ impl Default for AgentBuilder {
 
 impl AgentBuilder {
     pub fn provider(mut self, p: impl Provider + 'static) -> Self {
-        self.provider = Some(Box::new(p));
+        self.provider = Some(Arc::new(p));
+        self
+    }
+
+    /// A provider that several agents use.
+    pub fn shared_provider(mut self, p: Arc<dyn Provider>) -> Self {
+        self.provider = Some(p);
         self
     }
 
@@ -516,6 +522,12 @@ impl AgentBuilder {
 
     pub fn permission_policy(mut self, p: impl PermissionPolicy + 'static) -> Self {
         self.permission_policy = Some(Arc::new(p));
+        self
+    }
+
+    /// The policy of another agent.
+    pub fn shared_permission_policy(mut self, p: Arc<dyn PermissionPolicy>) -> Self {
+        self.permission_policy = Some(p);
         self
     }
 
@@ -613,7 +625,7 @@ impl AgentBuilder {
         });
 
         Ok(Agent {
-            provider: provider.into(),
+            provider,
             tools: self.tools,
             system_prompt: self.system_prompt,
             append_system_prompt: self.append_system_prompt,

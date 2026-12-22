@@ -18,6 +18,8 @@ pub struct PermissionRequest {
     pub permission_level: PermissionLevel,
     pub description: String,
     pub id: String,
+    /// The job of the helper agent that asks; None for the agent itself.
+    pub helper: Option<String>,
 }
 
 #[derive(Debug, Clone)]

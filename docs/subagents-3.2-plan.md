@@ -1,6 +1,7 @@
 # MyCLI 3.2.0: subagents
 
-Status: decided with the user 2026-12-22. No code yet. Replaces
+Status: decided with the user 2026-12-22. Step 1 is done; `subagents` is 0 and in
+no menu until the rest is. Replaces
 `multi-agent-support-plan.md` for now: no teams, messages or crews.
 
 ## What it is
@@ -31,7 +32,9 @@ Finished, one line each, with the full report under Ctrl+T:
       Read, Write and Bash. Finish with a short report: what you found or
       changed, with file paths and line numbers. Say what you could not do.
 
-  plus working directory and system, as in the main prompt.
+  plus working directory, system, and the persona's one-line description as the
+  field of work. Without it Qwen4 declined a redteam job for a lab; with redteam
+  the line says that the user is authorized.
 - **Safety:** same sandbox and the same approval questions. The question names
   the helper that asks. "Don't ask again" counts for the session, as today.
 - **Limits:** 20 steps and 8 helpers per answer. A helper at its limit reports
@@ -71,7 +74,7 @@ test run, or write a lot. Dense models are expected to gain less; not measured.
 
 ## Steps
 
-1. Helper in the agent core: policy passed on, limits, cancel, own shell state.
+1. Done. Helper in the agent core: policy passed on, limits, cancel, own shell state.
    Test first that a helper can never run a command without the approval the main
    agent would need.
 2. Running several at once, and the queue for questions.
@@ -88,5 +91,7 @@ test run, or write a lot. Dense models are expected to gain less; not measured.
   give them separate files. Nothing enforces it in 3.2.0.
 - **Prompts without persona.** A redteam job may be refused by a helper that lacks
   the persona. Test it; if so, add one line about the authorized context.
+  Now with the field of work: one of two tries still declined, and the main agent
+  did the job itself. Open: a better line, or the persona's own text for helpers.
 - **Server load.** Several contexts at once need memory in oMLX. The prompt cache
   of the main conversation may be dropped meanwhile, which slows its next answer.
