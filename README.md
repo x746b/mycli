@@ -16,6 +16,8 @@ One native Rust binary for Linux and macOS. Cloud models work too.
 - **Finishes your words** while you type and suggests your next prompt.
   [More](docs/USAGE.md#word-prediction)
 
+<img src="docs/images/helpers.png" width="640" alt="Two helper agents at work, each with its latest steps">
+
 **Keeps to its place**
 
 - **Sandboxed by default.** Commands and file tools reach your project, not your SSH keys or
@@ -61,7 +63,7 @@ One native Rust binary for Linux and macOS. Cloud models work too.
 `/settings` changes things, `/help` lists every command. Run `mycli --setup-links` once for
 clickable paths in Konsole or iTerm2.
 
-![The settings menu with the persona list open](docs/images/menu.png)
+![The settings menu, showing the Assistant section](docs/images/menu.png)
 
 ## Documentation
 
