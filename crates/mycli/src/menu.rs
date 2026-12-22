@@ -10,7 +10,7 @@ use crossterm::{execute, terminal};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Clear, Padding, Paragraph, Wrap};
 use ratatui::{backend::CrosstermBackend, Frame, Terminal};
 use std::io;
 use unicode_width::UnicodeWidthStr;
@@ -78,12 +78,16 @@ pub struct Menu {
     /// Text being typed into the selected number or text field.
     edit: Option<String>,
     targets: Vec<(Rect, Target)>,
+    /// Lines per row, as last drawn.
+    spacing: u16,
 }
 
 const ACCENT: Style = Style::new().fg(Color::Cyan);
 const DIM: Style = Style::new().fg(Color::Indexed(244));
 const CHANGED: Style = Style::new().fg(Color::Yellow);
-const SELECTED: Style = Style::new().add_modifier(Modifier::REVERSED);
+/// Foreground and background together, so it is readable on any theme.
+const ROW: Style = Style::new().fg(Color::Indexed(255)).bg(Color::Indexed(237));
+const BUTTON: Style = Style::new().fg(Color::Indexed(255)).bg(Color::Indexed(240));
 /// More options than this, or wider than the row, open as a list.
 const INLINE_OPTIONS: usize = 5;
 
@@ -91,7 +95,7 @@ fn fit(text: &str, width: usize) -> String { crate::ui::truncate(text, width) }
 
 impl Menu {
     pub fn new(sections: Vec<Section>) -> Self {
-        Self { sections, section: 0, row: 0, popup: None, edit: None, targets: Vec::new() }
+        Self { sections, section: 0, row: 0, popup: None, edit: None, targets: Vec::new(), spacing: 1 }
     }
 
     pub fn item(&self, id: &str) -> Option<&Item> { self.sections.iter().flat_map(|s| &s.items).find(|i| i.id == id) }
@@ -249,22 +253,30 @@ impl Menu {
     pub fn draw(&mut self, frame: &mut Frame) {
         self.targets.clear();
         let area = frame.area();
-        // As tall as the largest section, so it does not jump between them, plus
-        // the frame, help and buttons. Lists get some room as well.
-        let rows = self.sections.iter().map(|s| s.items.len()).max().unwrap_or(0).max(self.sections.len()).max(10) as u16;
-        let area = Rect { width: area.width.min(110), height: area.height.min(rows + 7), ..area };
-        let block = Block::bordered().border_type(BorderType::Rounded).border_style(ACCENT).title(" Settings ");
+        // Centred, and as tall as the largest section, so it does not jump
+        // between them. A blank line between rows when there is room.
+        let rows = self.sections.iter().map(|s| s.items.len()).max().unwrap_or(0).max(self.sections.len()) as u16;
+        let chrome = 11;
+        self.spacing = if rows * 2 + chrome <= area.height { 2 } else { 1 };
+        let width = (area.width * 3 / 5).clamp(96, 130).min(area.width);
+        let height = (rows * self.spacing + chrome).max(16).min(area.height);
+        let area = Rect { x: area.x + (area.width - width) / 2, y: area.y + (area.height - height) / 2, width, height };
+        let roomy = height >= 16;
+        let block = Block::bordered().border_type(BorderType::Rounded).border_style(DIM)
+            .title(Line::styled(" Settings ", ACCENT.add_modifier(Modifier::BOLD)).centered())
+            .padding(if roomy { Padding::new(3, 3, 1, 1) } else { Padding::ZERO });
         let inner = block.inner(area);
         frame.render_widget(block, area);
-        let [body, help, buttons] = Layout::vertical([Constraint::Min(3), Constraint::Length(4), Constraint::Length(1)]).areas(inner);
-        let side = self.sections.iter().map(|s| s.title.width()).max().unwrap_or(0) as u16 + 5;
+        let gap = u16::from(roomy);
+        let [body, _, help, _, buttons] = Layout::vertical([Constraint::Min(1), Constraint::Length(gap), Constraint::Length(3), Constraint::Length(gap), Constraint::Length(1)]).areas(inner);
+        let side = self.sections.iter().map(|s| s.title.width()).max().unwrap_or(0) as u16 + 8;
         let [left, right] = Layout::horizontal([Constraint::Length(side), Constraint::Min(20)]).areas(body);
 
-        for (index, section) in self.sections.iter().enumerate().take(left.height as usize) {
-            let row = Rect { y: left.y + index as u16, height: 1, width: left.width.saturating_sub(1), ..left };
-            let mark = if section.items.iter().any(Item::changed) { "•" } else { " " };
-            let style = if index == self.section { ACCENT.add_modifier(Modifier::BOLD) } else { Style::new() };
-            frame.render_widget(Line::from(vec![Span::styled(if index == self.section { "▸ " } else { "  " }, ACCENT), Span::styled(section.title.clone(), style), Span::styled(mark, CHANGED)]), row);
+        for (index, section) in self.sections.iter().enumerate().take(left.height.div_ceil(self.spacing) as usize) {
+            let row = Rect { y: left.y + index as u16 * self.spacing, height: 1, width: left.width.saturating_sub(1), ..left };
+            let mark = if section.items.iter().any(Item::changed) { " •" } else { " " };
+            let style = if index == self.section { ACCENT.add_modifier(Modifier::BOLD) } else { DIM };
+            frame.render_widget(Line::from(vec![Span::styled(section.title.clone(), style), Span::styled(mark, CHANGED)]), row);
             self.targets.push((row, Target::Section(index)));
         }
         self.draw_items(frame, right);
@@ -275,32 +287,33 @@ impl Menu {
 
     fn draw_items(&mut self, frame: &mut Frame, area: Rect) {
         let items = &self.sections[self.section].items;
-        let label_width = items.iter().map(|i| i.label.width()).max().unwrap_or(0).min(area.width as usize / 2) + 3;
-        let height = area.height as usize;
+        let label_width = items.iter().map(|i| i.label.width()).max().unwrap_or(0).min(area.width as usize / 2) + 6;
+        let height = area.height.div_ceil(self.spacing) as usize;
         let first = (self.row + 1).saturating_sub(height);
+        let frame_area = frame.area();
         for (line, (row, item)) in items.iter().enumerate().skip(first).take(height).enumerate() {
-            let y = area.y + line as u16;
+            let y = area.y + line as u16 * self.spacing;
             let whole = Rect { x: area.x, y, width: area.width, height: 1 };
             self.targets.push((whole, Target::Item(row)));
             let selected = row == self.row;
             let mark = if item.changed() { "• " } else { "  " };
-            frame.render_widget(Line::from(vec![Span::styled(mark, CHANGED),
-                Span::styled(fit(&item.label, label_width - 2), if selected { ACCENT.add_modifier(Modifier::BOLD) } else { Style::new() })]), whole);
+            if selected { frame.buffer_mut().set_style(whole.intersection(frame_area), ROW); }
+            frame.render_widget(Line::from(vec![Span::styled(mark, CHANGED), Span::raw(fit(&item.label, label_width - 4))]), whole);
 
             // Pieces of the value, each with what a click on it does.
-            let active = if selected { SELECTED } else { Style::new() };
+            let active = ACCENT;
             let mut pieces: Vec<(String, Style, Option<Target>)> = Vec::new();
             let room = (area.width as usize).saturating_sub(label_width);
             match &item.value {
                 _ if selected && self.edit.is_some() => pieces.push((format!("{}▏", self.edit.as_deref().unwrap_or("")), ACCENT, None)),
-                Value::Toggle(on) => pieces.push((if *on { "[x] on" } else { "[ ] off" }.into(), active, Some(Target::Open(row)))),
+                Value::Toggle(on) => pieces.push((if *on { "● on" } else { "○ off" }.into(), if *on { active } else { DIM }, Some(Target::Open(row)))),
                 Value::Choice { options, at } => {
-                    let width: usize = options.iter().map(|(_, label)| label.width() + 6).sum();
+                    let width: usize = options.iter().map(|(_, label)| label.width() + 5).sum();
                     if options.len() <= INLINE_OPTIONS && width <= room {
                         for (index, (_, label)) in options.iter().enumerate() {
                             let on = index == *at;
-                            pieces.push((format!("({}) {label}", if on { "•" } else { " " }), if on { active } else { DIM }, Some(Target::Option(row, index))));
-                            pieces.push(("  ".into(), Style::new(), None));
+                            pieces.push((format!("{} {label}", if on { "●" } else { "○" }), if on { active } else { DIM }, Some(Target::Option(row, index))));
+                            pieces.push(("   ".into(), Style::new(), None));
                         }
                     } else {
                         let label = options.get(*at).map_or("", |(_, label)| label);
@@ -308,11 +321,11 @@ impl Menu {
                     }
                 }
                 Value::Number { value, .. } => {
-                    pieces.push(("[-]".into(), DIM, Some(Target::Step(row, false))));
+                    pieces.push((" − ".into(), DIM, Some(Target::Step(row, false))));
                     pieces.push((format!(" {value} "), active, Some(Target::Open(row))));
-                    pieces.push(("[+]".into(), DIM, Some(Target::Step(row, true))));
+                    pieces.push((" + ".into(), DIM, Some(Target::Step(row, true))));
                 }
-                Value::Text(text) => pieces.push((if text.is_empty() { "[ add… ]".into() } else { fit(text, room) }, active, Some(Target::Open(row)))),
+                Value::Text(text) => pieces.push((if text.is_empty() { "add…".into() } else { fit(text, room) }, if text.is_empty() { DIM } else { active }, Some(Target::Open(row)))),
                 Value::Info(text) => pieces.push((fit(text, room), DIM, None)),
             }
             let mut x = area.x + label_width as u16;
@@ -327,27 +340,30 @@ impl Menu {
     }
 
     fn draw_help(&self, frame: &mut Frame, area: Rect) {
-        let mut lines = vec![Line::styled("─".repeat(area.width as usize), DIM)];
+        let mut lines = Vec::new();
         let item = self.items().get(self.row);
         if self.changed().any(|item| item.resets) {
             lines.push(Line::styled("Applying this starts a new conversation.", CHANGED));
         } else if item.is_some_and(|item| item.resets) {
             lines.push(Line::styled("Changing this starts a new conversation.", DIM));
         }
-        if let Some(item) = item { lines.push(Line::raw(item.help.clone())); }
+        if let Some(item) = item { lines.push(Line::styled(item.help.clone(), DIM)); }
         frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), area);
     }
 
     fn draw_buttons(&mut self, frame: &mut Frame, area: Rect) {
         let mut x = area.x;
-        for (label, outcome) in [(" a Apply to this session ", Outcome::Apply), (" s Apply and save ", Outcome::Save), (" Esc Cancel ", Outcome::Cancel)] {
+        for (label, outcome) in [("  Apply  a  ", Outcome::Apply), ("  Apply and save  s  ", Outcome::Save), ("  Cancel  Esc  ", Outcome::Cancel)] {
             let place = Rect { x, width: (label.width() as u16).min(area.right().saturating_sub(x)), ..area };
-            frame.render_widget(Span::styled(label, SELECTED), place);
+            frame.render_widget(Span::styled(label, BUTTON), place);
             self.targets.push((place, Target::Button(outcome)));
-            x = (place.right() + 1).min(area.right());
+            x = (place.right() + 2).min(area.right());
         }
-        let hint = " ↑↓ Tab move · ←→ change · Enter edit";
-        frame.render_widget(Span::styled(hint, DIM), Rect { x, width: area.right().saturating_sub(x), ..area });
+        let hint = "←→ change   Enter edit";
+        // Only when it fits whole, at the right edge.
+        if (area.right().saturating_sub(x)) as usize >= hint.width() {
+            frame.render_widget(Line::styled(hint, DIM).right_aligned(), Rect { x, width: area.right() - x, ..area });
+        }
     }
 
     fn draw_popup(&mut self, frame: &mut Frame, area: Rect) {
@@ -367,8 +383,8 @@ impl Menu {
         let first = (at + 1).saturating_sub(inner.height as usize);
         for (line, index) in matches.iter().skip(first).take(inner.height as usize).enumerate() {
             let row = Rect { y: inner.y + line as u16, height: 1, ..inner };
-            let style = if *index == popup.at { SELECTED } else { Style::new() };
-            frame.render_widget(Span::styled(format!(" {} ", fit(&options[*index].1, inner.width.saturating_sub(2) as usize)), style), row);
+            let style = if *index == popup.at { ROW } else { Style::new() };
+            frame.render_widget(Paragraph::new(format!("  {}", fit(&options[*index].1, inner.width.saturating_sub(3) as usize))).style(style), row);
             targets.push((row, Target::PopupRow(*index)));
         }
         if matches.is_empty() { frame.render_widget(Span::styled(" nothing matches ", DIM), inner); }
@@ -464,20 +480,20 @@ pub mod tests {
         assert_eq!(click(&mut m, "model-3 ▾"), None);
         click(&mut m, " model-7 ");
         assert_eq!(value(&m, "model"), "model-7");
-        click(&mut m, "[+]");
+        click(&mut m, " + ");
         assert_eq!(value(&m, "turns"), "35");
         assert!(screen(&mut m, 100, 24).iter().any(|r| r.contains("starts a new conversation")));
         click(&mut m, "Sandbox");
-        click(&mut m, "[x] on");
-        click(&mut m, "( ) off");
-        assert_eq!((value(&m, "on"), value(&m, "net")), ("off".into(), "off".into()));
-        click(&mut m, "[ add… ]");
+        click(&mut m, "● on");
+        click(&mut m, "○ on");
+        assert_eq!((value(&m, "on"), value(&m, "net")), ("off".into(), "on".into()));
+        click(&mut m, "add…");
         typed(&mut m, "~/htb");
         // Leaving a field by clicking keeps what was typed.
         assert_eq!(click(&mut m, "Apply and save"), Some(Outcome::Save));
         assert_eq!(value(&m, "dir"), "~/htb");
         assert_eq!(m.changed().count(), 5);
-        assert_eq!(click(&mut m, "Esc Cancel"), Some(Outcome::Cancel));
+        assert_eq!(click(&mut m, "Cancel  Esc"), Some(Outcome::Cancel));
     }
 
     #[test]

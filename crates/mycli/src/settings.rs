@@ -333,15 +333,15 @@ args = ["--token", "SECRET-ARG"]
         let config = config();
         let mut m = menu(&config);
         click(&mut m, "Assistant");
-        click(&mut m, "( ) full");
+        click(&mut m, "○ full");
         click(&mut m, "Sandbox");
-        click(&mut m, "( ) off");
+        click(&mut m, "○ on");
         click(&mut m, "Model");
         click(&mut m, "alpha ▾");
         click(&mut m, " beta ");
-        click(&mut m, "[+]");
+        click(&mut m, " + ");
         let list = commands(&m, false, &config);
-        assert_eq!(list, ["/model beta", "/set max_turns 35", "/tools full", "/set network off"]);
+        assert_eq!(list, ["/model beta", "/set max_turns 35", "/tools full", "/set network on"]);
     }
 
     #[test]
@@ -366,16 +366,16 @@ args = ["--token", "SECRET-ARG"]
         let mut m = menu(&config);
         click(&mut m, "alpha ▾");
         click(&mut m, " beta ");
-        click(&mut m, "[+]");
+        click(&mut m, " + ");
         click(&mut m, "Sandbox");
-        click(&mut m, "( ) off");
+        click(&mut m, "○ on");
         click(&mut m, "MCP");
-        click(&mut m, "[x] on");
+        click(&mut m, "● on");
         let message = save(&m, &config, &path).unwrap();
         assert!(message.contains("config.toml.bak"), "{message}");
         let text = std::fs::read_to_string(&path).unwrap();
         let expected = FILE.replace("\"alpha\"", "\"beta\"").replace("api_key = \"SECRET-LOCAL\"\n", "api_key = \"SECRET-LOCAL\"\nmax_turns = 35\n")
-            .replace("\"SECRET-ARG\"]\n", "\"SECRET-ARG\"]\nenabled = false\n") + "\n[sandbox]\nnetwork = false\n";
+            .replace("\"SECRET-ARG\"]\n", "\"SECRET-ARG\"]\nenabled = false\n") + "\n[sandbox]\nnetwork = true\n";
         assert_eq!(text, expected);
         assert_eq!(std::fs::read_to_string(dir.path().join("config.toml.bak")).unwrap(), FILE);
         for name in ["config.toml", "config.toml.bak"] {
@@ -388,7 +388,7 @@ args = ["--token", "SECRET-ARG"]
         let mut config = config();
         config.provider = "local:big".into();
         let mut m = menu(&config);
-        click(&mut m, "[+]");
+        click(&mut m, " + ");
         click(&mut m, "Assistant");
         click(&mut m, " ▾");
         click(&mut m, " redteam");
@@ -405,7 +405,7 @@ args = ["--token", "SECRET-ARG"]
         let dir = tempfile::tempdir().unwrap();
         let config = config();
         let mut m = menu(&config);
-        click(&mut m, "[+]");
+        click(&mut m, " + ");
         let path = dir.path().join("config.toml");
         std::fs::write(&path, "model = [").unwrap();
         assert!(save(&m, &config, &path).is_err());
