@@ -5,8 +5,11 @@
 
 use crate::markdown;
 use crate::ui::{self, ACCENT, BOLD, DIM, GREEN, ITALIC, RED, RESET, YELLOW};
+use crate::transcript;
+use parking_lot::Mutex;
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Whether reasoning is streamed to the terminal. On by default; toggled with
@@ -90,6 +93,9 @@ pub struct Renderer {
     /// Reasoning text for the current block, kept so a hidden block can still
     /// be printed later with `/thinking`.
     think_text: String,
+    /// Reasoning printed so far in the current block, and its transcript item.
+    think_shown: Arc<Mutex<String>>,
+    think_item: u64,
     /// Partial (unwrapped) reasoning line being accumulated.
     think_line: String,
     /// Reasoning from the most recent completed block.
@@ -123,6 +129,8 @@ impl Renderer {
             in_thinking: false,
             in_tool: false,
             think_text: String::new(),
+            think_shown: Default::default(),
+            think_item: 0,
             think_line: String::new(),
             last_thinking: String::new(),
             text_block_open: false,
@@ -210,7 +218,7 @@ impl Renderer {
                 continue;
             }
             if ch == '\n' {
-                self.emit_thinking_line();
+                self.emit_thinking_line("\n");
                 continue;
             }
             self.think_line.push(ch);
@@ -220,17 +228,17 @@ impl Renderer {
                     Some(pos) if pos > width / 3 => {
                         let rest = self.think_line[pos + 1..].to_string();
                         self.think_line.truncate(pos);
-                        self.emit_thinking_line();
+                        self.emit_thinking_line(" ");
                         self.think_line = rest;
                     }
-                    _ => self.emit_thinking_line(),
+                    _ => self.emit_thinking_line(""),
                 }
             }
         }
     }
 
     fn thinking_width(&self) -> usize {
-        ui::panel_width().saturating_sub(4).max(20)
+        thinking_width()
     }
 
     fn begin_thinking(&mut self) {
@@ -241,31 +249,27 @@ impl Renderer {
         self.think_pending_blank = false;
         self.flush_text_buffer();
         self.text_block_open = false;
-        let mut err = io::stderr();
-        if thinking_visible() {
-            let _ = write!(err, "\n  {DIM}{ITALIC}✻ Thinking{RESET}\n");
-        } else {
-            // Give the collapsed indicator a line of its own — it redraws with
-            // \r, so it would otherwise overwrite whatever precedes it.
-            let _ = write!(err, "\n");
-        }
-        let _ = err.flush();
+        // Also when hidden: Ctrl+O may reveal the rest of the block. The
+        // collapsed indicator overwrites its line, so it gets one of its own.
+        let title = if thinking_visible() { format!("\n  {DIM}{ITALIC}✻ Thinking{RESET}\n") } else { "\n".into() };
+        self.think_shown = Default::default();
+        let (shown, head) = (self.think_shown.clone(), title.clone());
+        self.think_item = transcript::begin(&title, move || head.clone() + &thinking_rows(&shown.lock(), thinking_width()));
     }
 
-    fn emit_thinking_line(&mut self) {
+    /// Print the accumulated row. `end` is what separated it from the next one
+    /// in the reasoning itself: a newline, or nothing but the wrapping.
+    fn emit_thinking_line(&mut self, end: &str) {
         let line = std::mem::take(&mut self.think_line);
         if line.trim().is_empty() {
             // Hold it back: only render a gap that turns out to be interior.
             self.think_pending_blank = self.think_emitted > 0;
+            transcript::grow(self.think_item, "", || self.think_shown.lock().push_str(&format!("{line}{end}")));
             return;
         }
-        let mut err = io::stderr();
-        if self.think_pending_blank {
-            let _ = write!(err, "  {DIM}│{RESET}\n");
-            self.think_pending_blank = false;
-        }
-        let _ = write!(err, "  {DIM}│ {line}{RESET}\n");
-        let _ = err.flush();
+        let gap = if std::mem::take(&mut self.think_pending_blank) { format!("  {DIM}│{RESET}\n") } else { String::new() };
+        transcript::grow(self.think_item, &format!("{gap}  {DIM}│ {line}{RESET}\n"),
+            || self.think_shown.lock().push_str(&format!("{line}{end}")));
         self.think_emitted += 1;
     }
 
@@ -273,11 +277,7 @@ impl Renderer {
     /// still sees that the model is working.
     fn draw_collapsed_thinking(&self) {
         let chars = self.think_text.chars().count();
-        let _ = write!(
-            io::stderr(),
-            "\r\x1b[K  {DIM}{ITALIC}✻ Thinking… {chars} chars · ctrl+o to show{RESET}"
-        );
-        let _ = io::stderr().flush();
+        transcript::live(format!("  {DIM}{ITALIC}✻ Thinking… {chars} chars · ctrl+o to show{RESET}"));
     }
 
     fn end_thinking(&mut self) {
@@ -287,14 +287,13 @@ impl Renderer {
         self.in_thinking = false;
         if thinking_visible() && !raw_mode() {
             if !self.think_line.is_empty() {
-                self.emit_thinking_line();
+                self.emit_thinking_line("\n");
             }
             self.think_pending_blank = false;
         } else if !raw_mode() {
             self.think_line.clear();
-            let _ = write!(io::stderr(), "\n");
+            eprintln!();
         }
-        let _ = io::stderr().flush();
         self.last_thinking = std::mem::take(&mut self.think_text);
     }
 
@@ -304,13 +303,11 @@ impl Renderer {
         if self.last_thinking.trim().is_empty() {
             return false;
         }
-        let width = self.thinking_width();
-        let mut err = io::stderr();
-        let _ = write!(err, "\n  {DIM}{ITALIC}✻ Thinking (replay){RESET}\n");
-        for line in ui::wrap(&self.last_thinking, width) {
-            let _ = write!(err, "  {DIM}│ {line}{RESET}\n");
-        }
-        let _ = err.flush();
+        let text = self.last_thinking.clone();
+        transcript::edraw(move || {
+            let rows: String = ui::wrap(&text, thinking_width()).iter().map(|line| format!("  {DIM}│ {line}{RESET}\n")).collect();
+            format!("\n  {DIM}{ITALIC}✻ Thinking (replay){RESET}\n{rows}")
+        });
         true
     }
 
@@ -328,24 +325,24 @@ impl Renderer {
         self.text_block_open = false;
 
         let (icon, color) = ui::tool_style(name);
-        let width = ui::panel_width();
-        let summary = ui::tool_summary(name, input, width.saturating_sub(name.len() + 6));
-        let mut out = format!("\r\n  {color}{BOLD}{icon} {name}{RESET}");
-        if !summary.is_empty() {
-            let summary = match ui::tool_path(name, input) {
-                Some(path) => crate::links::path(&summary, path),
-                None => summary,
-            };
-            out.push_str(&format!("  {DIM}{summary}{RESET}"));
-        }
-        out.push_str("\r\n");
-        if full_tool_output() {
-            out.push_str(&format!("    input: {}\r\n", input));
-        }
+        // More than any header shows, without keeping whole files around.
+        let summary = ui::tool_summary(name, input, 400);
+        let path = ui::tool_path(name, input).map(str::to_string);
+        let full = if full_tool_output() { format!("    input: {input}\r\n") } else { String::new() };
+        let name = name.to_string();
         // One write, so a concurrent dialog cannot land mid-header.
-        let mut err = io::stderr();
-        let _ = err.write_all(out.as_bytes());
-        let _ = err.flush();
+        transcript::edraw(move || {
+            let mut out = format!("\r\n  {color}{BOLD}{icon} {name}{RESET}");
+            if !summary.is_empty() {
+                let summary = ui::truncate(&summary, ui::panel_width().saturating_sub(name.len() + 6));
+                let summary = match &path {
+                    Some(path) => crate::links::path(&summary, path),
+                    None => summary,
+                };
+                out.push_str(&format!("  {DIM}{summary}{RESET}"));
+            }
+            format!("{out}\r\n{full}")
+        });
     }
 
     pub fn tool_end(&mut self, name: &str, result: &str, is_error: bool, duration: Duration) {
@@ -353,30 +350,28 @@ impl Renderer {
         let (color, icon) = if is_error { (RED, "\u{2717}") } else { (GREEN, "\u{2713}") };
         let lines = result.lines().count();
 
-        let mut out = format!(
+        let head = format!(
             "  {color}\u{23bf} {icon}{RESET} {DIM}{}{RESET}\r\n",
             summarize_result(name, result, lines, is_error, duration)
         );
 
         let take = if full_tool_output() { usize::MAX } else if is_error { ERROR_PREVIEW } else { RESULT_PREVIEW };
         let body_color = if is_error { RED } else { DIM };
-        let width = ui::panel_width().saturating_sub(6);
-        let mut shown = 0;
+        let full = full_tool_output();
+        let mut preview = Vec::new();
         for line in result.lines() {
-            if line.trim().is_empty() && shown == 0 {
+            if line.trim().is_empty() && preview.is_empty() {
                 continue; // skip leading blank lines
             }
-            if shown >= take {
+            if preview.len() >= take {
                 break;
             }
-            out.push_str(&format!(
-                "    {body_color}{}{RESET}\r\n",
-                crate::links::linkify(&if full_tool_output() { line.to_string() } else { ui::truncate(line, width) })
-            ));
-            shown += 1;
+            preview.push(if full { line.to_string() } else { ui::truncate(line, 400) });
         }
+        let shown = preview.len();
+        let mut tail = String::new();
         if lines > shown && shown > 0 {
-            out.push_str(&format!(
+            tail.push_str(&format!(
                 "    {DIM}\u{2026} +{} line{} · ctrl+t to view{RESET}\r\n",
                 lines - shown,
                 if lines - shown == 1 { "" } else { "s" }
@@ -384,9 +379,14 @@ impl Renderer {
         }
 
         // One write: a concurrent approval dialog must not split this block.
-        let mut err = io::stderr();
-        let _ = err.write_all(out.as_bytes());
-        let _ = err.flush();
+        transcript::edraw(move || {
+            let width = ui::panel_width().saturating_sub(6);
+            let body: String = preview.iter().map(|line| format!(
+                "    {body_color}{}{RESET}\r\n",
+                crate::links::linkify(&if full { line.clone() } else { ui::truncate(line, width) })
+            )).collect();
+            format!("{head}{body}{tail}")
+        });
     }
 
     // \u{2500}\u{2500}\u{2500} Diagnostics \u{2500}\u{2500}\u{2500}
@@ -412,16 +412,17 @@ impl Renderer {
 
     pub fn error(&mut self, msg: &str) {
         self.flush();
-        let mut panel = ui::Panel::new("Error", RED);
-        panel.text(msg, RED);
-        let _ = write!(io::stderr(), "\n{}", panel.render());
-        let _ = io::stderr().flush();
+        let msg = msg.to_string();
+        transcript::edraw(move || {
+            let mut panel = ui::Panel::new("Error", RED);
+            panel.text(&msg, RED);
+            format!("\n{}", panel.render())
+        });
     }
 
     /// A dim, single-line notice (mode switches, hints).
     pub fn notice(&mut self, msg: &str) {
-        let _ = write!(io::stderr(), "  {DIM}{msg}{RESET}\n");
-        let _ = io::stderr().flush();
+        eprintln!("  {DIM}{msg}{RESET}");
     }
 
     // ─── Lifecycle ──────────────────────────────────────────────────────────
@@ -443,8 +444,7 @@ impl Renderer {
     pub fn complete(&mut self) {
         self.flush();
         self.text_block_open = false;
-        let _ = write!(io::stdout(), "\n");
-        let _ = io::stdout().flush();
+        println!();
     }
 
     fn print_markdown(&mut self, text: &str) {
@@ -454,11 +454,10 @@ impl Renderer {
         // drawing. Benchmarks and redirected output need the original text.
         if raw_mode() {
             print!("{text}");
-            let _ = io::stdout().flush();
             return;
         }
-        let rendered = crate::links::linkify(&markdown::render(text, ui::wrap_width()));
-        if !self.text_block_open {
+        let marker = if !self.text_block_open {
+            let rendered = render_markdown(text);
             if rendered.trim().is_empty() {
                 return;
             }
@@ -469,19 +468,39 @@ impl Renderer {
             let starts_block = ui::strip_ansi(&rendered)
                 .trim_start()
                 .starts_with(|c| "╭┌├└╰│─".contains(c));
-            print!("\n{ACCENT}●{RESET}{}", if starts_block { "\n" } else { " " });
-        }
-        print!("{rendered}");
-        let _ = io::stdout().flush();
+            format!("\n{ACCENT}●{RESET}{}", if starts_block { "\n" } else { " " })
+        } else {
+            String::new()
+        };
+        let text = text.to_string();
+        transcript::draw(move || format!("{marker}{}", render_markdown(&text)));
     }
+}
+
+fn render_markdown(text: &str) -> String {
+    crate::links::linkify(&markdown::render(text, ui::wrap_width()))
+}
+
+fn thinking_width() -> usize {
+    ui::panel_width().saturating_sub(4).max(20)
+}
+
+/// Reasoning as it streams: no blank rows at the ends, one for any gap.
+fn thinking_rows(text: &str, width: usize) -> String {
+    let mut out = String::new();
+    let mut gap = false;
+    for line in ui::wrap(text, width) {
+        if line.trim().is_empty() { gap = !out.is_empty(); continue; }
+        if std::mem::take(&mut gap) { out.push_str(&format!("  {DIM}│{RESET}\n")); }
+        out.push_str(&format!("  {DIM}│ {line}{RESET}\n"));
+    }
+    out
 }
 
 /// Told the user their Esc was seen. Printed from the key watcher thread, so
 /// it is one write and deliberately short.
 pub fn interrupt_notice() {
-    let mut err = io::stderr();
-    let _ = err.write_all(format!("\n  {YELLOW}\u{2718} interrupted{RESET}\n").as_bytes());
-    let _ = err.flush();
+    eprint!("\n  {YELLOW}\u{2718} interrupted{RESET}\n");
 }
 
 /// One-line outcome for a finished tool: what it produced and how long it took.
@@ -544,21 +563,14 @@ pub fn logo() {
         lines.push(format!("{last}{pad}{RESET}{DIM}{version}"));
     }
 
-    let _ = write!(
-        io::stderr(),
-        "\n{ACCENT}{BOLD}{}{RESET}\n\n",
-        lines.join("\n")
-    );
-    let _ = io::stderr().flush();
+    eprint!("\n{ACCENT}{BOLD}{}{RESET}\n\n", lines.join("\n"));
 }
 
 /// Print the session context line, after the agent is built.
 pub fn session_info(config: &crate::config::Config, model_display: &str) {
     let dir = config.working_dir.display().to_string();
     let cwd = crate::links::path(&ui::short_path(&dir), &dir);
-    let mut err = io::stderr();
-    let _ = write!(
-        err,
+    eprint!(
         "  {} · {} · Tools: {} · max_turns:{} · {}\n",
         config.provider,
         model_display,
@@ -566,12 +578,18 @@ pub fn session_info(config: &crate::config::Config, model_display: &str) {
         config.max_turns,
         cwd,
     );
-    let _ = err.flush();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redrawn_reasoning_wraps_again_without_stray_gaps() {
+        let rows = |width| ui::strip_ansi(&thinking_rows("\n\none two three\n\n\nfour\n\n", width));
+        assert_eq!(rows(40), "  │ one two three\n  │\n  │ four\n");
+        assert_eq!(rows(8), "  │ one two\n  │ three\n  │\n  │ four\n");
+    }
 
     #[test]
     fn result_summary_reports_shape_and_timing() {

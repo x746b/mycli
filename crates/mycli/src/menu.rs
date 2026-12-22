@@ -392,13 +392,13 @@ impl Menu {
     }
 }
 
-struct Screen;
+struct Screen { _hold: crate::transcript::Hold }
 impl Screen {
     fn enter() -> io::Result<Self> {
         // Full raw mode, unlike the key watcher: Ctrl+C must reach the menu as
         // a key, because the signal handler would exit without restoring.
         terminal::enable_raw_mode()?;
-        let guard = Self;
+        let guard = Self { _hold: crate::transcript::hold() };
         execute!(io::stderr(), terminal::EnterAlternateScreen, event::EnableMouseCapture)?;
         // The status line restricts scrolling to a region.
         io::Write::write_all(&mut io::stderr(), b"\x1b[r")?;

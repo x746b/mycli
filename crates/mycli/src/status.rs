@@ -122,6 +122,8 @@ pub fn setup() {
     let Ok((_, rows)) = crossterm::terminal::size() else {
         return;
     };
+    // Even when it does not fit now: the terminal may grow.
+    STATE.lock().enabled = true;
     if rows < FOOTER_ROWS + 2 {
         return;
     }
@@ -134,7 +136,15 @@ pub fn setup() {
     let mut err = io::stderr();
     let _ = err.write_all(out.as_bytes());
     let _ = err.flush();
-    STATE.lock().enabled = true;
+}
+
+/// The sequence that reserves the footer rows, for a redraw of everything.
+/// Moves the cursor.
+pub fn region() -> String {
+    match crossterm::terminal::size() {
+        Ok((_, rows)) if rows >= FOOTER_ROWS + 2 && STATE.lock().enabled => format!("\x1b[1;{}r", rows - FOOTER_ROWS),
+        _ => String::new(),
+    }
 }
 
 /// Restore the full-screen scroll region and clear the footer.
@@ -334,13 +344,24 @@ fn fmt_tokens(n: u64) -> String {
 /// Repaint the footer. Safe to call at any time, including while rustyline is
 /// editing a line: the cursor is saved and restored around the write.
 pub fn draw() {
+    // One write. `write!` emits a syscall per format fragment, so a footer
+    // built piecewise can be cut in half by the agent thread's output and land
+    // in the middle of a panel.
+    let out = frame();
+    let mut err = io::stderr();
+    let _ = err.write_all(out.as_bytes());
+    let _ = err.flush();
+}
+
+/// The footer as [`draw`] prints it; empty when there is none.
+pub fn frame() -> String {
     let state = STATE.lock();
     if !state.enabled {
-        return;
+        return String::new();
     }
     let (cols, rows) = match crossterm::terminal::size() {
         Ok((c, r)) if r >= FOOTER_ROWS + 2 => (c as usize, r),
-        _ => return,
+        _ => return String::new(),
     };
 
     // Line 1: working directory and git branch.
@@ -379,7 +400,7 @@ pub fn draw() {
         speed.push_str(&format!(" · tg {} t/s", fmt_rate(tg)));
     }
 
-    let left = format!(
+    let left = |speed: &str, reasoning: &str| format!(
         "{}{}↑{} ↓{}{speed} · ctx {} · {} · think:{}{}",
         if cersei_tools::sandbox::active().is_none() { format!("{}sandbox off{RESET}{DIM} · ", ui::YELLOW) } else { String::new() },
         crate::audit::badge().map(|text| format!("{text}{DIM} · ")).unwrap_or_default(),
@@ -388,23 +409,13 @@ pub fn draw() {
         ctx,
         state.persona,
         if crate::render::thinking_visible() { "on" } else { "off" },
-        state.reasoning,
+        reasoning,
     );
     let right = format!("({}) {}", state.provider, state.model);
 
-    // Pad between the halves so the model sits flush right; drop the right
-    // half entirely rather than let the line wrap onto the scroll region.
-    let used = ui::display_width(&left) + ui::display_width(&right);
-    let stats = if used + 2 <= cols {
-        format!("{left}{}{right}", " ".repeat(cols - used))
-    } else {
-        ui::truncate(&left, cols)
-    };
+    let stats = fit(&[left(&speed, &state.reasoning), left("", &state.reasoning), left("", "")], &right, cols);
 
-    // One write. `write!` emits a syscall per format fragment, so a footer
-    // built piecewise can be cut in half by the agent thread's output and land
-    // in the middle of a panel.
-    let out = format!(
+    format!(
         "\x1b[s\x1b[{};1H\x1b[K{DIM}{}{RESET}\x1b[{};1H\x1b[K{DIM}{}{RESET}\x1b[{};1H\x1b[K{DIM}{}{RESET}\x1b[u",
         rows - 2,
         "─".repeat(cols),
@@ -412,10 +423,19 @@ pub fn draw() {
         ui::truncate(&location, cols),
         rows,
         stats,
-    );
-    let mut err = io::stderr();
-    let _ = err.write_all(out.as_bytes());
-    let _ = err.flush();
+    )
+}
+
+/// One line with the model flush right. In a narrow terminal the details give
+/// way first, then the model; the line never wraps onto the scroll region.
+fn fit(lefts: &[String], right: &str, cols: usize) -> String {
+    for left in lefts {
+        let used = ui::display_width(left) + ui::display_width(right);
+        if used + 2 <= cols {
+            return format!("{left}{}{right}", " ".repeat(cols - used));
+        }
+    }
+    ui::truncate(lefts.last().map_or("", String::as_str), cols)
 }
 
 #[cfg(test)]
@@ -601,6 +621,15 @@ mod tests {
         update_usage(&usage(9000, 100, NONE));
         assert_eq!(STATE.lock().last_in, 1250);
         reset_tokens();
+    }
+
+    #[test]
+    fn narrow_footer_keeps_the_model_before_the_details() {
+        let lefts = ["tokens speed effort".to_string(), "tokens effort".into(), "tokens".into()];
+        assert_eq!(fit(&lefts, "model", 30), "tokens speed effort      model");
+        assert_eq!(fit(&lefts, "model", 21), "tokens effort   model");
+        assert_eq!(fit(&lefts, "model", 13), "tokens  model");
+        assert_eq!(fit(&lefts, "model", 5), "toke…");
     }
 
     #[test]

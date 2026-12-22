@@ -179,7 +179,7 @@ fn risk_style(level: PermissionLevel) -> (&'static str, &'static str) {
 
 /// Render the approval dialog: a panel showing the *actual* request (command
 /// text, file diff, content preview) rather than just the tool name.
-fn draw_permission_panel(req: &PermissionRequest) {
+fn permission_panel(req: &PermissionRequest) -> String {
     let (icon, _) = ui::tool_style(&req.tool_name);
     let (color, verb) = risk_style(req.permission_level);
 
@@ -191,9 +191,7 @@ fn draw_permission_panel(req: &PermissionRequest) {
     panel.blank();
     panel.row(format!("{DIM}{verb} · approval required{RESET}"));
 
-    let mut stderr = io::stderr();
-    let _ = write!(stderr, "\r\n{}", panel.render());
-    let _ = stderr.flush();
+    format!("\r\n{}", panel.render())
 }
 
 /// Interactive permission prompt with ←→ / Tab selection.
@@ -213,11 +211,9 @@ fn permission_prompt(req: &PermissionRequest, offer_session: bool) -> char {
     let options = options.as_slice();
     let mut sel: usize = 0;
 
-    // Flush any pending output before showing the prompt
-    let _ = io::stdout().flush();
-    let _ = io::stderr().flush();
-
-    draw_permission_panel(req);
+    let _hold = crate::transcript::hold();
+    let request = req.clone();
+    crate::transcript::edraw(move || permission_panel(&request));
 
     let mut stderr = io::stderr();
 
@@ -237,6 +233,8 @@ fn permission_prompt(req: &PermissionRequest, offer_session: bool) -> char {
     draw_permission_options(&mut stderr, options, sel);
 
     let result = loop {
+        if crate::transcript::redraw() { draw_permission_options(&mut stderr, options, sel); }
+        if !event::poll(RESIZE_CHECK).unwrap_or(true) { continue; }
         if let Ok(Event::Key(KeyEvent { code, .. })) = event::read() {
             match code {
                 KeyCode::Left | KeyCode::BackTab => {
@@ -277,6 +275,9 @@ fn permission_prompt(req: &PermissionRequest, offer_session: bool) -> char {
     result
 }
 
+/// How often an open dialog looks for a new terminal size.
+const RESIZE_CHECK: std::time::Duration = std::time::Duration::from_millis(100);
+
 fn draw_permission_options(w: &mut impl io::Write, options: &[(char, &str)], sel: usize) {
     let _ = write!(w, "\x1b[K  ");
     for (i, (_key, label)) in options.iter().enumerate() {
@@ -286,7 +287,11 @@ fn draw_permission_options(w: &mut impl io::Write, options: &[(char, &str)], sel
             let _ = write!(w, " {DIM} {label} {RESET}");
         }
     }
-    let _ = write!(w, "   {DIM}←→ move · enter confirm · esc deny{RESET}\r\n");
+    // The line is redrawn in place, so it must never wrap.
+    let hint = "   ←→ move · enter confirm · esc deny";
+    let used: usize = 2 + options.iter().map(|(_, label)| ui::display_width(label) + 3).sum::<usize>();
+    let hint = if used + ui::display_width(hint) < ui::term_width() { hint } else { "" };
+    let _ = write!(w, "{DIM}{hint}{RESET}\r\n");
     let _ = w.flush();
 }
 
@@ -377,7 +382,16 @@ impl Highlighter for MyHelper {
         prompt: &'p str,
         _default: bool,
     ) -> Cow<'b, str> {
-        Cow::Borrowed(prompt)
+        match crate::transcript::before_prompt() {
+            Some(screen) => Cow::Owned(screen + prompt),
+            None => Cow::Borrowed(prompt),
+        }
+    }
+
+    /// Called on every edit and cursor move, before the editor draws it.
+    fn highlight_char(&self, line: &str, pos: usize, _kind: rustyline::highlight::CmdKind) -> bool {
+        crate::transcript::prompt_edited(line, pos);
+        false
     }
 }
 impl Validator for MyHelper {}
@@ -439,17 +453,21 @@ impl ConditionalEventHandler for ToggleThinking {
 /// Open the input frame. Leave the rows below the prompt to the editor:
 /// prepainting a closing rule there leaves fragments inside multiline input.
 fn prompt_open() {
-    let rule = "─".repeat(ui::text_width());
-    print!("\n{DIM}{rule}{RESET}\n");
-    let _ = io::stdout().flush();
+    crate::transcript::draw(|| format!("\n{DIM}{}{RESET}\n", "─".repeat(ui::text_width())));
 }
 
 /// Readline has moved below the entire submitted input, including wrapped
 /// rows. Only now is the position of the closing rule known.
 fn prompt_close() {
-    let rule = "─".repeat(ui::text_width());
-    print!("{DIM}{rule}{RESET}\n");
-    let _ = io::stdout().flush();
+    crate::transcript::draw(|| format!("{DIM}{}{RESET}\n", "─".repeat(ui::text_width())));
+}
+
+/// Read a line, starting with `initial`, and keep it in the transcript.
+fn read_line(editor: &mut Editor<MyHelper, rustyline::history::DefaultHistory>, prompt: &str, initial: &str) -> rustyline::Result<String> {
+    crate::transcript::prompt_opened(prompt);
+    let read = editor.readline_with_initial(prompt, (initial, ""));
+    crate::transcript::prompt_closed(format!("{prompt}{}\n", read.as_deref().unwrap_or("")));
+    read
 }
 
 fn prompt_line() -> String {
@@ -618,12 +636,14 @@ fn interactive_picker(models: &[String], current: &str, title: &str) -> Option<S
     let mut sel = initial;
     let count = models.len();
     if count == 0 { return None; }
-    let visible = count.min(terminal::size().map(|(_, h)| usize::from(h).saturating_sub(8)).unwrap_or(16).clamp(1, 20));
-    let total_lines = visible + 1; // header + visible rows
+    let rows = || count.min(terminal::size().map(|(_, h)| usize::from(h).saturating_sub(8)).unwrap_or(16).clamp(1, 20));
+    let mut visible = rows();
+    let mut total_lines = visible + 1; // header + visible rows
 
     if !keys::stdin_is_tty() {
         return None;
     }
+    let _hold = crate::transcript::hold();
     keys::enter();
 
     let mut stderr = io::stderr();
@@ -632,6 +652,12 @@ fn interactive_picker(models: &[String], current: &str, title: &str) -> Option<S
     draw_picker(&mut stderr, models, sel, current, title, visible);
 
     let result = loop {
+        if crate::transcript::redraw() {
+            visible = rows();
+            total_lines = visible + 1;
+            draw_picker(&mut stderr, models, sel, current, title, visible);
+        }
+        if !event::poll(RESIZE_CHECK).unwrap_or(true) { continue; }
         if let Ok(Event::Key(KeyEvent { code, .. })) = event::read() {
             match code {
                 KeyCode::Up | KeyCode::Char('k') => {
@@ -1432,6 +1458,7 @@ fn launch_benchmark(args: &[String], renderer: &mut Renderer) {
         return;
     };
     let python = std::env::var("BENCH_PYTHON").unwrap_or_else(|_| "python3".into());
+    let _hold = crate::transcript::hold();
     status::teardown();
     let result = Command::new(&python).arg(&script).args(args).status();
     status::setup();
@@ -1687,8 +1714,7 @@ fn handle_command(cmd: &str, args: &str, config: &Config, current_model: &str, p
         "thinking" | "think" => CommandResult::Thinking(args.trim().to_lowercase()),
         "reasoning" | "effort" => CommandResult::Reasoning(args.trim().to_lowercase()),
         "clear" | "cls" => {
-            print!("\x1b[2J\x1b[1;1H");
-            let _ = io::stdout().flush();
+            crate::transcript::clear();
             CommandResult::Continue
         }
         "exit" | "quit" | "q" => CommandResult::Exit,
@@ -2036,6 +2062,7 @@ pub async fn run(cli: Cli, config: Config) -> anyhow::Result<()> {
     crate::memory::initialize()?;
     config.persona = prompts.resolve_persona(&config.persona).to_owned();
     render::set_thinking_visible(config.show_thinking);
+    if cli.prompt.is_none() { crate::transcript::start(); }
     render::logo();
     let (mut agent, mut current_model) = build_agent(&mut config, &prompts, &skills, cancel_token.clone()).await?;
     let mut session = if let Some(journal) = resumed {
@@ -2113,6 +2140,7 @@ pub async fn run(cli: Cli, config: Config) -> anyhow::Result<()> {
         .build();
     let mut editor = Editor::with_config(rl_config)?;
     editor.set_helper(Some(MyHelper::new()));
+    crate::transcript::watch();
     // The default Ctrl+U only kills back to the start of the current line.
     // Kill the whole buffer so accidental multiline pastes can be cleared
     // from any cursor position, with Ctrl+Y available to restore the text.
@@ -2171,10 +2199,8 @@ pub async fn run(cli: Cli, config: Config) -> anyhow::Result<()> {
         let read = if let Some(command) = command {
             eprintln!("  {DIM}{command}{RESET}");
             Ok(command)
-        } else if pending.is_empty() {
-            editor.readline(&prompt_line())
         } else {
-            editor.readline_with_initial(&prompt_line(), (&pending, ""))
+            read_line(&mut editor, &prompt_line(), &pending)
         };
         if !from_menu { prompt_close(); }
         let mut input = match read {
@@ -2214,7 +2240,7 @@ pub async fn run(cli: Cli, config: Config) -> anyhow::Result<()> {
                 let Some(selected) = interactive_picker(&labels, "", "Select skill (Enter runs, Esc cancels)") else { continue; };
                 let index = labels.iter().position(|label| *label == selected).unwrap();
                 let arguments = if let Some(hint) = &available[index].argument_hint {
-                    match editor.readline(&format!("Arguments {hint} (blank for none): ")) {
+                    match read_line(&mut editor, &format!("Arguments {hint} (blank for none): "), "") {
                         Ok(value) => value,
                         Err(_) => continue,
                     }
@@ -2263,7 +2289,7 @@ pub async fn run(cli: Cli, config: Config) -> anyhow::Result<()> {
                         (first.to_string(), tail.trim().to_string())
                     } else { (session.snapshot().metadata.id, rest.to_string()) };
                     if name.is_empty() {
-                        let Ok(value) = editor.readline("Session name: ") else { continue; };
+                        let Ok(value) = read_line(&mut editor, "Session name: ", "") else { continue; };
                         name = value;
                     }
                     let result = if id == session.snapshot().metadata.id { session.rename(&name) }
@@ -2311,7 +2337,7 @@ pub async fn run(cli: Cli, config: Config) -> anyhow::Result<()> {
                     let closing = session.snapshot().metadata;
                     renderer.notice(&format!("Closing {} ({})", closing.name, closing.id));
                     loop {
-                        let answer = editor.readline("Keep this session archive and resumable context? [Y/n] ");
+                        let answer = read_line(&mut editor, "Keep this session archive and resumable context? [Y/n] ", "");
                         match answer.as_deref().map(str::trim).map(str::to_ascii_lowercase) {
                             Ok(value) if value == "n" || value == "no" => {
                                 match session.delete() {
@@ -2598,6 +2624,7 @@ pub async fn run(cli: Cli, config: Config) -> anyhow::Result<()> {
         session.sync(&agent, &config, &current_model)?;
     }
 
+    crate::transcript::stop();
     status::teardown();
 
     // Save history

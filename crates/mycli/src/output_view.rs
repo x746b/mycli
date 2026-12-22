@@ -87,13 +87,13 @@ fn columns(line: &str, left: usize, width: usize) -> String {
     result
 }
 
-struct Screen;
+struct Screen { _hold: crate::transcript::Hold }
 impl Screen {
     fn enter() -> io::Result<Self> {
         crate::keys::enter();
         let mut stderr = io::stderr();
         // Construct the guard before terminal writes so failures restore state.
-        let guard = Self;
+        let guard = Self { _hold: crate::transcript::hold() };
         execute!(stderr, terminal::EnterAlternateScreen, cursor::Hide)?;
         write!(stderr, "\x1b[r")?;
         Ok(guard)

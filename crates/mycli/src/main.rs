@@ -1,6 +1,8 @@
 //! mycli — Lightweight AI coding CLI.
 //! Local-first (oMLX), cloud-ready (Kimi, DeepSeek).
 
+#[macro_use]
+mod transcript;
 mod audit;
 mod config;
 mod help;

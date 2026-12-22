@@ -40,7 +40,7 @@ pub fn term_width() -> usize {
     crossterm::terminal::size()
         .map(|(c, _)| c as usize)
         .ok()
-        .filter(|&c| c >= 20)
+        .filter(|&c| c > 0)
         .unwrap_or(80)
 }
 
@@ -104,13 +104,28 @@ pub fn strip_ansi(s: &str) -> String {
     out
 }
 
+/// Length of the escape sequence `s` starts with, by the rules of [`strip_ansi`].
+fn escape_len(s: &str) -> usize {
+    let tail = &s[1..];
+    let len = match tail.chars().next() {
+        Some('[') => tail[1..].find(|c| ('\x40'..='\x7e').contains(&c)).map(|i| i + 2),
+        Some(']') => tail.find(['\x07', '\x1b']).map(|i| {
+            if tail[i..].starts_with('\x07') { i + 1 } else { i + 1 + tail[i + 1..].chars().next().map_or(0, char::len_utf8) }
+        }),
+        Some(c) => Some(c.len_utf8()),
+        None => Some(0),
+    };
+    1 + len.unwrap_or(tail.len())
+}
+
 /// Rendered column width of a possibly-styled string.
 pub fn display_width(s: &str) -> usize {
     UnicodeWidthStr::width(strip_ansi(s).as_str())
 }
 
 /// Truncate to `max` display columns, appending `…` when shortened.
-/// Unicode-safe: never slices mid-codepoint.
+/// Unicode-safe: never slices mid-codepoint. Styling takes no columns and is
+/// closed at the cut.
 pub fn truncate(s: &str, max: usize) -> String {
     if display_width(s) <= max {
         return s.to_string();
@@ -120,15 +135,28 @@ pub fn truncate(s: &str, max: usize) -> String {
     }
     let mut out = String::new();
     let mut w = 0;
-    for c in s.chars() {
+    let mut rest = s;
+    while let Some(c) = rest.chars().next() {
+        if c == '\x1b' {
+            let end = escape_len(rest);
+            out.push_str(&rest[..end]);
+            rest = &rest[end..];
+            continue;
+        }
         let cw = UnicodeWidthStr::width(c.to_string().as_str());
         if w + cw > max - 1 {
             break;
         }
         out.push(c);
         w += cw;
+        rest = &rest[c.len_utf8()..];
     }
     out.push('…');
+    if out.contains('\x1b') {
+        // A link left open would swallow everything after it.
+        if out.contains("\x1b]8;") { out.push_str("\x1b]8;;\x1b\\"); }
+        out.push_str(RESET);
+    }
     out
 }
 
@@ -520,6 +548,14 @@ mod tests {
         let rendered = p.render();
         let widths: Vec<usize> = rendered.lines().map(display_width).collect();
         assert!(widths.windows(2).all(|w| w[0] == w[1]), "{widths:?}");
+    }
+
+    #[test]
+    fn truncation_ignores_styling_and_closes_it() {
+        assert_eq!(truncate("\x1b[31mabcdef\x1b[0m", 4), "\x1b[31mabc…\x1b[0m");
+        assert_eq!(truncate("\x1b[31mabc\x1b[0m", 3), "\x1b[31mabc\x1b[0m");
+        let link = "\x1b]8;;mycli://x\x1b\\abcdef\x1b]8;;\x1b\\";
+        assert_eq!(truncate(link, 4), "\x1b]8;;mycli://x\x1b\\abc…\x1b]8;;\x1b\\\x1b[0m");
     }
 
     #[test]
