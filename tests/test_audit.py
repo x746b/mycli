@@ -64,7 +64,7 @@ web_search=false
         before = captures()
         curl = 'curl -so /dev/null -m 10 '
         text = run([curl + 'https://example.com', curl + 'https://www.google.com', 'getent hosts api.openai.com; true'],
-                   ['/audit on 0', 'go', '/audit', '/audit only example.com', '/audit except example.com', '/audit off', '/quit', 'n'], '-y')
+                   ['/audit on 0', 'go', '/audit', '/audit only example.com', '/audit except example.com', '/audit stop', '/quit', 'n'], '-y')
         first, only, except_, final = text.split('Audit since')[1:]
         left = first.split('LEFT THE LAB')[1].split('OTHER PROGRAMS')[0].split('NAMES LOOKED UP')[0]
         assert re.search(r'OTHER +example\.com:443', left) and re.search(r'GOOGLE +www\.google\.com:443', left), first

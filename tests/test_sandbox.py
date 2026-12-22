@@ -162,6 +162,33 @@ web_search=false
         assert (home / 'approved.txt').read_text() == 'OUT\n' and not (home / 'denied.txt').exists()
         print('PASS: leaving the sandbox is always asked, never remembered')
 
+        # Keys typed before a dialog appears must not answer it, and are not lost.
+        load([bash('sleep 1; echo first'), bash('echo SECOND > typed.txt')])
+        pid, fd = pty.fork()
+        if pid == 0:
+            os.chdir(project)
+            os.execve(str(BINARY), [str(BINARY), '--allow', str(extra)], dict(env, TERM='xterm-256color'))
+        seen = b''
+        expect(b'sandbox on')
+        time.sleep(.5)
+        os.write(fd, b'go\r')
+        mark = expect(b'enter confirm')
+        os.write(fd, b'y')
+        time.sleep(.5)
+        os.write(fd, b'yyyyyyyyyyyyyyyy')
+        expect(b'enter confirm', mark)
+        time.sleep(.5)
+        assert not (project / 'typed.txt').exists(), seen
+        os.write(fd, b'n')
+        done = expect(b'ALL DONE', mark)
+        os.write(fd, b'abcdefghijklmnop')  # a burst just as the answer ends
+        expect(b'yyyyyyyyyyyyyyyyabcdefghijklmnop', done)
+        os.write(fd, b'\x15/quit\r')
+        expect(b'Keep this session', done)
+        os.write(fd, b'n\r')
+        os.waitpid(pid, 0)
+        print('PASS: keys typed ahead never approve a command and reach the next prompt')
+
         # Programs that open the terminal must not be stopped by the kernel.
         for args in ([], ['--no-sandbox']):
             load([bash('stty sane < /dev/tty; echo finished', timeout=5000)])

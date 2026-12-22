@@ -231,6 +231,8 @@ fn permission_prompt(req: &PermissionRequest, offer_session: bool) -> char {
         return input.trim().chars().next().unwrap_or('n');
     }
     keys::enter();
+    // Only keys pressed from here on may answer.
+    keys::stash_pending();
 
     draw_permission_options(&mut stderr, options, sel);
 

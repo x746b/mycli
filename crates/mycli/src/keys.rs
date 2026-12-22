@@ -168,6 +168,37 @@ impl Drop for KeyWatcher {
     }
 }
 
+/// Keep a key for the next prompt. Enter is not kept: text typed ahead waits
+/// there for the user to send it.
+fn type_ahead(code: crossterm::event::KeyCode, modifiers: crossterm::event::KeyModifiers) {
+    use crossterm::event::{KeyCode, KeyModifiers};
+    let mut buf = TYPEAHEAD.lock();
+    match code {
+        KeyCode::Char(c) if !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
+            if buf.len() < TYPEAHEAD_CAP { buf.push(c); }
+        }
+        KeyCode::Backspace => { buf.pop(); }
+        _ => {}
+    }
+}
+
+/// Move keys that were already typed into the type-ahead buffer.
+///
+/// crossterm reads everything available at once and queues it where only
+/// crossterm looks. Left there, the keys are lost to the line editor, or answer
+/// a dialog that was not on screen when they were typed.
+pub fn stash_pending() {
+    use crossterm::event::{self, Event};
+    if !stdin_is_tty() { return; }
+    while let Ok(true) = event::poll(Duration::ZERO) {
+        match event::read() {
+            Ok(Event::Key(key)) => type_ahead(key.code, key.modifiers),
+            Ok(_) => {}
+            Err(_) => return,
+        }
+    }
+}
+
 fn watch(stop: Arc<AtomicBool>, cancel: CancellationToken) {
     use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
 
@@ -214,18 +245,8 @@ fn watch(stop: Arc<AtomicBool>, cancel: CancellationToken) {
                 render::toggle_thinking();
                 crate::status::draw();
             }
-            KeyCode::Char(c)
-                if !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-            {
-                let mut buf = TYPEAHEAD.lock();
-                if buf.len() < TYPEAHEAD_CAP {
-                    buf.push(c);
-                }
-            }
-            KeyCode::Backspace => {
-                TYPEAHEAD.lock().pop();
-            }
-            _ => {}
+            _ => type_ahead(code, modifiers),
         }
     }
+    stash_pending();
 }

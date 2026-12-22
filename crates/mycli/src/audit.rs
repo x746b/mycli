@@ -775,8 +775,9 @@ fn render(record: &Record, filter: &Filter) -> String {
         && !record.expected.contains(name) && match filter { Filter::All => true, _ => filter.shows(IpAddr::from([0, 0, 0, 0]), name) }).collect();
     let servers: BTreeSet<String> = shown.iter().filter(|r| r.dns).flat_map(|r| r.addresses.iter().map(|ip| ip.to_string())).collect();
     if !servers.is_empty() {
-        out.push_str(&format!("\n  {ACCENT}NAME LOOKUPS{RESET} {DIM}sent to {} · {} different names, from any program{RESET}\n",
-            servers.into_iter().collect::<Vec<_>>().join(", "), record.lookups.len()));
+        out.push_str(&format!("\n  {ACCENT}NAME LOOKUPS{RESET} {DIM}sent to {} · {}, from any program{RESET}\n",
+            servers.into_iter().collect::<Vec<_>>().join(", "),
+            match record.lookups.len() { 1 => "1 name".into(), n => format!("{n} different names") }));
     }
     if !lookups.is_empty() {
         out.push_str(&format!("\n  {ACCENT}FLAGGED NAMES LOOKED UP{RESET} {DIM}by any program{RESET}\n"));
@@ -800,7 +801,7 @@ fn render(record: &Record, filter: &Filter) -> String {
 pub fn slash(args: &str, config: &Config) -> Result<String> {
     let words: Vec<&str> = args.split_whitespace().collect();
     match words.as_slice() {
-        ["on", rest @ ..] => {
+        ["on" | "start", rest @ ..] => {
             let (limit, rest) = match rest.split_first().and_then(|(word, rest)| Some((duration(word)?, rest))) {
                 Some(found) => found,
                 None => (Some(DEFAULT_LIMIT), rest),
@@ -810,7 +811,7 @@ pub fn slash(args: &str, config: &Config) -> Result<String> {
             start(&config.audit, filter, limit)?;
             Ok(started_line() + "\n")
         }
-        ["off"] => stop().ok_or_else(|| anyhow::anyhow!("The audit is not on. Start it with /audit on.")),
+        ["off" | "stop"] => stop().ok_or_else(|| anyhow::anyhow!("The audit is not on. Start it with /audit on.")),
         [] | ["only" | "except" | "all", ..] => {
             let filter = if words.is_empty() { None } else { Some(Filter::parse(&words)?) };
             let mut guard = AUDIT.lock();
