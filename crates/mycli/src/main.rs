@@ -4,6 +4,7 @@
 #[macro_use]
 mod transcript;
 mod audit;
+mod blocks;
 mod config;
 mod help;
 mod background;

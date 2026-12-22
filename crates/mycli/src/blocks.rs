@@ -1,0 +1,255 @@
+//! What the conversation is made of. Each block knows its content and draws
+//! itself for the current terminal width, so the transcript can print it again
+//! after a resize.
+
+use crate::ui::{self, ACCENT, BOLD, DIM, GREEN, ITALIC, RED, RESET, YELLOW};
+use cersei_tools::permissions::PermissionRequest;
+use cersei_tools::PermissionLevel;
+use serde_json::Value;
+use std::time::Duration;
+
+/// How many lines of a successful tool's output to echo inline.
+const RESULT_PREVIEW: usize = 6;
+/// How many lines of a failed tool's output to echo inline.
+const ERROR_PREVIEW: usize = 10;
+/// Columns kept of a line that is cut to the terminal width later: more than
+/// any layout shows, without keeping whole files around.
+const KEPT_COLUMNS: usize = 400;
+
+pub enum Block {
+    /// Needs no layout.
+    Text(String),
+    /// A line of the input frame; `gap` puts a blank row above it.
+    Rule { gap: bool },
+    /// Markdown from the model; `first` opens the answer with its marker.
+    Answer { text: String, first: bool },
+    /// Reasoning, which grows while it streams.
+    Thinking { title: bool, text: String },
+    /// Reasoning printed again on request.
+    Recall(String),
+    ToolCall { name: String, summary: String, path: Option<String>, input: Option<String> },
+    ToolResult { head: String, lines: Vec<String>, more: usize, is_error: bool, whole: bool },
+    Approval(PermissionRequest),
+    Error(String),
+}
+
+impl Block {
+    pub fn tool_call(name: &str, input: &Value) -> Self {
+        Block::ToolCall {
+            name: name.into(),
+            summary: ui::tool_summary(name, input, KEPT_COLUMNS),
+            path: ui::tool_path(name, input).map(str::to_string),
+            input: full_tool_output().then(|| input.to_string()),
+        }
+    }
+
+    pub fn tool_result(name: &str, result: &str, is_error: bool, duration: Duration) -> Self {
+        let whole = full_tool_output();
+        let total = result.lines().count();
+        let take = if whole { usize::MAX } else if is_error { ERROR_PREVIEW } else { RESULT_PREVIEW };
+        let lines: Vec<String> = result.lines()
+            .skip_while(|line| line.trim().is_empty())
+            .take(take)
+            .map(|line| if whole { line.to_string() } else { ui::truncate(line, KEPT_COLUMNS) })
+            .collect();
+        let more = if lines.is_empty() { 0 } else { total - lines.len() };
+        Block::ToolResult { head: summarize_result(name, result, total, is_error, duration), lines, more, is_error, whole }
+    }
+
+    /// Only the answer and the input frame go to stdout, so a pipe gets just
+    /// what the model said.
+    pub fn stderr(&self) -> bool {
+        !matches!(self, Block::Answer { .. } | Block::Rule { .. })
+    }
+
+    /// Roughly how much memory the content takes.
+    pub fn len(&self) -> usize {
+        match self {
+            Block::Text(text) | Block::Recall(text) | Block::Error(text)
+            | Block::Answer { text, .. } | Block::Thinking { text, .. } => text.len(),
+            Block::ToolCall { summary, input, .. } => summary.len() + input.as_ref().map_or(0, String::len),
+            Block::ToolResult { lines, .. } => lines.iter().map(String::len).sum(),
+            Block::Approval(request) => request.tool_input.to_string().len(),
+            Block::Rule { .. } => 0,
+        }
+    }
+
+    pub fn draw(&self) -> String {
+        match self {
+            Block::Text(text) => text.clone(),
+            Block::Rule { gap } => format!("{}{DIM}{}{RESET}\n", if *gap { "\n" } else { "" }, "─".repeat(ui::text_width())),
+            Block::Answer { text, first } => draw_answer(text, *first),
+            Block::Thinking { title, text } => {
+                let title = if *title { format!("  {DIM}{ITALIC}✻ Thinking{RESET}\n") } else { String::new() };
+                format!("\n{title}{}", thinking_rows(text, thinking_width()))
+            }
+            Block::Recall(text) => {
+                let rows: String = ui::wrap(text, thinking_width()).iter().map(|line| format!("  {DIM}│ {line}{RESET}\n")).collect();
+                format!("\n  {DIM}{ITALIC}✻ Thinking (replay){RESET}\n{rows}")
+            }
+            Block::ToolCall { name, summary, path, input } => draw_tool_call(name, summary, path.as_deref(), input.as_deref()),
+            Block::ToolResult { head, lines, more, is_error, whole } => draw_tool_result(head, lines, *more, *is_error, *whole),
+            Block::Approval(request) => draw_approval(request),
+            Block::Error(message) => {
+                let mut panel = ui::Panel::new("Error", RED);
+                panel.text(message, RED);
+                format!("\n{}", panel.render())
+            }
+        }
+    }
+}
+
+fn full_tool_output() -> bool {
+    std::env::var("MYCLI_FULL_TOOL_OUTPUT")
+        .map(|value| !value.is_empty() && value != "0")
+        .unwrap_or(false)
+}
+
+// ─── Answer ─────────────────────────────────────────────────────────────────
+
+/// The markdown laid out for this width, links included.
+pub fn markdown(text: &str) -> String {
+    crate::links::linkify(&crate::markdown::render(text, ui::wrap_width()))
+}
+
+fn draw_answer(text: &str, first: bool) -> String {
+    let rendered = markdown(text);
+    if !first { return rendered; }
+    // A block element — a table, a code fence — starts with its own frame, so
+    // the marker goes on the line above rather than butting up against it.
+    let framed = ui::strip_ansi(&rendered).trim_start().starts_with(|c| "╭┌├└╰│─".contains(c));
+    format!("\n{ACCENT}●{RESET}{}{rendered}", if framed { "\n" } else { " " })
+}
+
+// ─── Reasoning ──────────────────────────────────────────────────────────────
+
+pub fn thinking_width() -> usize {
+    ui::panel_width().saturating_sub(4).max(20)
+}
+
+/// Reasoning as it streams: no blank rows at the ends, one for any gap.
+fn thinking_rows(text: &str, width: usize) -> String {
+    let mut out = String::new();
+    let mut gap = false;
+    for line in ui::wrap(text, width) {
+        if line.trim().is_empty() { gap = !out.is_empty(); continue; }
+        if std::mem::take(&mut gap) { out.push_str(&format!("  {DIM}│{RESET}\n")); }
+        out.push_str(&format!("  {DIM}│ {line}{RESET}\n"));
+    }
+    out
+}
+
+// ─── Tools ──────────────────────────────────────────────────────────────────
+
+fn draw_tool_call(name: &str, summary: &str, path: Option<&str>, input: Option<&str>) -> String {
+    let (icon, color) = ui::tool_style(name);
+    let mut out = format!("\r\n  {color}{BOLD}{icon} {name}{RESET}");
+    if !summary.is_empty() {
+        let summary = ui::truncate(summary, ui::panel_width().saturating_sub(name.len() + 6));
+        let summary = match path {
+            Some(path) => crate::links::path(&summary, path),
+            None => summary,
+        };
+        out.push_str(&format!("  {DIM}{summary}{RESET}"));
+    }
+    out.push_str("\r\n");
+    if let Some(input) = input { out.push_str(&format!("    input: {input}\r\n")); }
+    out
+}
+
+fn draw_tool_result(head: &str, lines: &[String], more: usize, is_error: bool, whole: bool) -> String {
+    let (color, icon) = if is_error { (RED, "✗") } else { (GREEN, "✓") };
+    let body = if is_error { RED } else { DIM };
+    let width = ui::panel_width().saturating_sub(6);
+    let mut out = format!("  {color}⎿ {icon}{RESET} {DIM}{head}{RESET}\r\n");
+    for line in lines {
+        let line = if whole { line.clone() } else { ui::truncate(line, width) };
+        out.push_str(&format!("    {body}{}{RESET}\r\n", crate::links::linkify(&line)));
+    }
+    if more > 0 {
+        out.push_str(&format!("    {DIM}… +{more} line{} · ctrl+t to view{RESET}\r\n", if more == 1 { "" } else { "s" }));
+    }
+    out
+}
+
+/// One-line outcome for a finished tool: what it produced and how long it took.
+fn summarize_result(name: &str, result: &str, lines: usize, is_error: bool, duration: Duration) -> String {
+    let secs = duration.as_secs_f64();
+    let took = if secs >= 1.0 {
+        format!("{secs:.1}s")
+    } else {
+        format!("{}ms", duration.as_millis())
+    };
+    if is_error {
+        return format!("{name} failed · {took}");
+    }
+    let shape = if result.trim().is_empty() {
+        "no output".to_string()
+    } else if lines <= 1 {
+        format!("{} chars", result.chars().count())
+    } else {
+        format!("{lines} lines")
+    };
+    format!("{shape} · {took}")
+}
+
+// ─── Approval ───────────────────────────────────────────────────────────────
+
+/// Risk colour and verb for a permission level, used to tint the dialog.
+fn risk_style(level: PermissionLevel) -> (&'static str, &'static str) {
+    match level {
+        PermissionLevel::Dangerous => (RED, "destructive"),
+        PermissionLevel::Execute => (YELLOW, "runs a command"),
+        PermissionLevel::Write => (YELLOW, "modifies files"),
+        _ => (ACCENT, "reads only"),
+    }
+}
+
+/// The approval dialog: a panel showing the *actual* request (command text,
+/// file diff, content preview) rather than just the tool name.
+fn draw_approval(request: &PermissionRequest) -> String {
+    let (icon, _) = ui::tool_style(&request.tool_name);
+    let (color, verb) = risk_style(request.permission_level);
+    let mut panel = ui::Panel::new(format!("{icon}  {}", request.tool_name), color);
+    let inner = panel.inner_width();
+    for row in ui::tool_detail(&request.tool_name, &request.tool_input, inner) {
+        panel.row(row);
+    }
+    panel.blank();
+    panel.row(format!("{DIM}{verb} · approval required{RESET}"));
+    format!("\r\n{}", panel.render())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redrawn_reasoning_wraps_again_without_stray_gaps() {
+        let rows = |width| ui::strip_ansi(&thinking_rows("\n\none two three\n\n\nfour\n\n", width));
+        assert_eq!(rows(40), "  │ one two three\n  │\n  │ four\n");
+        assert_eq!(rows(8), "  │ one two\n  │ three\n  │\n  │ four\n");
+    }
+
+    #[test]
+    fn result_summary_reports_shape_and_timing() {
+        let d = Duration::from_millis(120);
+        assert_eq!(summarize_result("Bash", "", 0, false, d), "no output · 120ms");
+        assert_eq!(summarize_result("Bash", "hi", 1, false, d), "2 chars · 120ms");
+        assert_eq!(summarize_result("Bash", "a\nb\nc", 3, false, d), "3 lines · 120ms");
+        assert_eq!(
+            summarize_result("Bash", "boom", 1, true, Duration::from_millis(2500)),
+            "Bash failed · 2.5s"
+        );
+    }
+
+    #[test]
+    fn result_previews_skip_leading_blanks_and_count_the_rest() {
+        let result = format!("\n\n{}", (1..=9).map(|n| format!("line {n}\n")).collect::<String>());
+        let drawn = ui::strip_ansi(&Block::tool_result("Bash", &result, false, Duration::ZERO).draw());
+        assert!(drawn.contains("⎿ ✓ 11 lines · 0ms\r\n    line 1\r\n") && drawn.contains("line 6") && !drawn.contains("line 7"));
+        assert!(drawn.contains("… +5 lines · ctrl+t"));
+        let empty = ui::strip_ansi(&Block::tool_result("Bash", "\n\n", false, Duration::ZERO).draw());
+        assert_eq!(empty, "  ⎿ ✓ no output · 0ms\r\n");
+    }
+}

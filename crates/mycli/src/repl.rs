@@ -167,33 +167,6 @@ impl PermissionPolicy for InteractivePermissions {
     }
 }
 
-/// Risk colour and verb for a permission level, used to tint the dialog.
-fn risk_style(level: PermissionLevel) -> (&'static str, &'static str) {
-    match level {
-        PermissionLevel::Dangerous => (RED, "destructive"),
-        PermissionLevel::Execute => (YELLOW, "runs a command"),
-        PermissionLevel::Write => (YELLOW, "modifies files"),
-        _ => (ACCENT, "reads only"),
-    }
-}
-
-/// Render the approval dialog: a panel showing the *actual* request (command
-/// text, file diff, content preview) rather than just the tool name.
-fn permission_panel(req: &PermissionRequest) -> String {
-    let (icon, _) = ui::tool_style(&req.tool_name);
-    let (color, verb) = risk_style(req.permission_level);
-
-    let mut panel = ui::Panel::new(format!("{icon}  {}", req.tool_name), color);
-    let inner = panel.inner_width();
-    for row in ui::tool_detail(&req.tool_name, &req.tool_input, inner) {
-        panel.row(row);
-    }
-    panel.blank();
-    panel.row(format!("{DIM}{verb} · approval required{RESET}"));
-
-    format!("\r\n{}", panel.render())
-}
-
 /// Interactive permission prompt with ←→ / Tab selection.
 fn permission_prompt(req: &PermissionRequest, offer_session: bool) -> char {
     use crossterm::event::{self, Event, KeyCode, KeyEvent};
@@ -212,8 +185,7 @@ fn permission_prompt(req: &PermissionRequest, offer_session: bool) -> char {
     let mut sel: usize = 0;
 
     let _hold = crate::transcript::hold();
-    let request = req.clone();
-    crate::transcript::edraw(move || permission_panel(&request));
+    crate::transcript::block(crate::blocks::Block::Approval(req.clone()));
 
     let mut stderr = io::stderr();
 
@@ -453,13 +425,13 @@ impl ConditionalEventHandler for ToggleThinking {
 /// Open the input frame. Leave the rows below the prompt to the editor:
 /// prepainting a closing rule there leaves fragments inside multiline input.
 fn prompt_open() {
-    crate::transcript::draw(|| format!("\n{DIM}{}{RESET}\n", "─".repeat(ui::text_width())));
+    crate::transcript::block(crate::blocks::Block::Rule { gap: true });
 }
 
 /// Readline has moved below the entire submitted input, including wrapped
 /// rows. Only now is the position of the closing rule known.
 fn prompt_close() {
-    crate::transcript::draw(|| format!("{DIM}{}{RESET}\n", "─".repeat(ui::text_width())));
+    crate::transcript::block(crate::blocks::Block::Rule { gap: false });
 }
 
 /// Read a line, starting with `initial`, and keep it in the transcript.

@@ -12,6 +12,7 @@
 //! - otherwise the thread started by [`watch`] does it, with the input line the
 //!   editor last reported.
 
+use crate::blocks::Block;
 use crate::status;
 use parking_lot::Mutex;
 use std::collections::VecDeque;
@@ -61,27 +62,22 @@ fn place(text: &str, at: (usize, usize), cols: usize) -> (usize, usize) {
     if col == cols { (row + 1, 0) } else { (row, col) }
 }
 
-type Draw = Box<dyn Fn() -> String + Send>;
-
-enum Item {
-    Text(String),
-    /// Laid out for the current width, with the last result and its width.
-    Draw { id: u64, draw: Draw, width: usize, text: String },
+struct Item {
+    id: u64,
+    block: Block,
+    /// The last drawing and the width it was made for; 0 when out of date.
+    /// Plain text is not copied here.
+    drawn: String,
+    width: usize,
 }
 
 impl Item {
     fn text(&mut self, now: usize) -> &str {
-        match self {
-            Item::Text(text) => text,
-            Item::Draw { draw, width, text, .. } => {
-                if *width != now { *text = draw(); *width = now; }
-                text
-            }
-        }
+        if let Block::Text(text) = &self.block { return text; }
+        if self.width != now { self.drawn = self.block.draw(); self.width = now; }
+        &self.drawn
     }
-    fn len(&self) -> usize {
-        match self { Item::Text(text) | Item::Draw { text, .. } => text.len() }
-    }
+    fn len(&self) -> usize { self.block.len().max(self.drawn.len()) }
 }
 
 struct Transcript {
@@ -109,23 +105,24 @@ fn size() -> (u16, u16) {
 }
 
 impl Transcript {
-    fn push(&mut self, item: Item) {
-        if !self.on { return; }
+    fn push(&mut self, block: Block, drawn: String) -> u64 {
+        if !self.on { return 0; }
         if !self.live.is_empty() {
             let live = std::mem::take(&mut self.live);
-            self.bytes += live.len();
-            self.items.push_back(Item::Text(live));
+            self.push(Block::Text(live), String::new());
         }
-        self.bytes += item.len();
+        self.bytes += block.len().max(drawn.len());
         // Many small prints make one line; keep them together.
-        if let (Item::Text(new), Some(Item::Text(last))) = (&item, self.items.back_mut()) {
-            if last.len() < 4096 { last.push_str(new); return; }
+        if let (Block::Text(new), Some(Item { block: Block::Text(last), .. })) = (&block, self.items.back_mut()) {
+            if last.len() < 4096 { last.push_str(new); return 0; }
         }
-        self.items.push_back(item);
+        self.next_id += 1;
+        self.items.push_back(Item { id: self.next_id, block, drawn, width: size().0 as usize });
         while self.bytes > MAX_BYTES && self.items.len() > 1 {
             self.bytes -= self.items.pop_front().map_or(0, |item| item.len());
             self.dropped = true;
         }
+        self.next_id
     }
 
     fn resized(&self) -> bool {
@@ -171,48 +168,25 @@ pub fn stop() {
 pub fn print(text: String, stderr: bool) {
     let mut t = TRANSCRIPT.lock();
     if stderr { write(&mut io::stderr(), &text) } else { write(&mut io::stdout(), &text) }
-    t.push(Item::Text(text));
+    t.push(Block::Text(text), String::new());
 }
 
-/// Print something whose layout depends on the width.
-pub fn draw(draw: impl Fn() -> String + Send + 'static) {
-    record(false, draw);
-}
-
-/// The same on stderr: everything that is not the model's answer.
-pub fn edraw(draw: impl Fn() -> String + Send + 'static) {
-    record(true, draw);
-}
-
-fn record(stderr: bool, draw: impl Fn() -> String + Send + 'static) {
+/// Print a block. The id is for [`grow`].
+pub fn block(block: Block) -> u64 {
     let mut t = TRANSCRIPT.lock();
-    let text = draw();
-    if stderr { write(&mut io::stderr(), &text) } else { write(&mut io::stdout(), &text) }
-    let width = size().0 as usize;
-    t.push(Item::Draw { id: 0, draw: Box::new(draw), width, text });
+    let drawn = block.draw();
+    if block.stderr() { write(&mut io::stderr(), &drawn) } else { write(&mut io::stdout(), &drawn) }
+    t.push(block, drawn)
 }
 
-/// Print `shown`, the start of something that arrives in pieces. `draw` must
-/// return all of it so far; pass the returned id to [`grow`] for the rest.
-pub fn begin(shown: &str, draw: impl Fn() -> String + Send + 'static) -> u64 {
+/// Print `shown`, the next piece of a block, and add it to its content with
+/// `update`. Under one lock, so a redraw sees either both or neither.
+pub fn grow(id: u64, shown: &str, update: impl FnOnce(&mut Block)) {
     let mut t = TRANSCRIPT.lock();
     write(&mut io::stderr(), shown);
-    t.next_id += 1;
-    let id = t.next_id;
-    t.push(Item::Draw { id, draw: Box::new(draw), width: 0, text: shown.into() });
-    id
-}
-
-/// Print the next piece. `update` changes what the item's `draw` returns; it
-/// runs under the lock, so a redraw sees either both or neither.
-pub fn grow(id: u64, shown: &str, update: impl FnOnce()) {
-    let mut t = TRANSCRIPT.lock();
-    write(&mut io::stderr(), shown);
-    update();
-    for item in t.items.iter_mut().rev() {
-        if let Item::Draw { id: found, width, .. } = item {
-            if *found == id { *width = 0; break; }
-        }
+    if let Some(item) = t.items.iter_mut().rev().find(|item| item.id == id) {
+        update(&mut item.block);
+        item.width = 0;
     }
 }
 
@@ -271,7 +245,7 @@ pub fn prompt_edited(line: &str, pos: usize) {
 pub fn prompt_closed(text: String) {
     let mut t = TRANSCRIPT.lock();
     t.prompt = None;
-    t.push(Item::Text(text));
+    t.push(Block::Text(text), String::new());
 }
 
 /// What the line editor must print before its prompt. It calls this on its own
@@ -340,12 +314,16 @@ mod tests {
     #[test]
     fn redraw_keeps_order_and_raw_mode_line_ends() {
         let mut t = transcript();
-        t.push(Item::Text("one\n".into()));
-        t.push(Item::Draw { id: 0, draw: Box::new(|| "new layout\n".into()), width: usize::MAX, text: "old layout\n".into() });
+        t.push(Block::Text("one\n".into()), String::new());
+        t.push(Block::Error("new layout".into()), "old layout\n".into());
+        t.items[1].width = usize::MAX;
         t.live = "thinking 1".into();
-        t.push(Item::Text("\nthree\r\n".into()));
+        t.push(Block::Text("\nthree\r\n".into()), String::new());
         t.live = "working".into();
-        assert!(t.redraw().contains("one\r\nnew layout\r\nthinking 1\r\nthree\r\nworking"));
+        let drawn = crate::ui::strip_ansi(&t.redraw());
+        let at = |text| drawn.find(text).unwrap_or_else(|| panic!("no {text:?} in {drawn:?}"));
+        assert!(at("one\r\n") < at("new layout") && at("new layout") < at("thinking 1\r\nthree\r\nworking"));
+        assert!(!drawn.contains("old layout"));
     }
 
     #[test]
@@ -361,7 +339,7 @@ mod tests {
     #[test]
     fn old_output_is_dropped_and_that_is_said() {
         let mut t = transcript();
-        for n in 0..6 { t.push(Item::Text(format!("{n}{}", "x".repeat(1024 * 1024)))); }
+        for n in 0..6 { t.push(Block::Text(format!("{n}{}", "x".repeat(1024 * 1024))), String::new()); }
         assert!(t.bytes <= MAX_BYTES && t.items.len() == 3);
         assert!(t.redraw().contains("no longer kept"));
     }
