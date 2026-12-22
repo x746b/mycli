@@ -52,8 +52,8 @@ mycli --cloud deepseek                  # start on a cloud provider
 mycli -y "find the bug in ./test.rs"    # single-shot, auto-approve tools
 ```
 
-In the REPL, `/help` lists every command and `/help <command>` shows its
-options. Tab completes commands and subcommands.
+In the REPL, `/settings` opens all settings in a clickable menu. `/help` lists
+every command and `/help <command>` shows its options. Tab completes commands and subcommands.
 
 ## Documentation
 
