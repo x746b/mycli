@@ -49,7 +49,11 @@ pub fn show(messages: &[Message]) {
                     // So that Ctrl+T works for these, too.
                     crate::output_view::record(name, &result, None, is_error, std::time::Duration::ZERO);
                     block(Block::tool_call(name, input));
-                    block(Block::tool_result(name, &result, is_error, None));
+                    block(if name == cersei_agent::agent_tool::NAME && !is_error {
+                        Block::helper_report(&result, None, None)
+                    } else {
+                        Block::tool_result(name, &result, is_error, None)
+                    });
                 }
                 _ => {}
             }

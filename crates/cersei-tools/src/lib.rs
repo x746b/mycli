@@ -63,6 +63,11 @@ pub trait Tool: Send + Sync {
         ToolCategory::Custom
     }
 
+    /// The same, knowing the id of the call.
+    async fn execute_call(&self, _id: &str, input: Value, ctx: &ToolContext) -> ToolResult {
+        self.execute(input, ctx).await
+    }
+
     /// How many calls of this tool in one answer may run at the same time.
     fn at_once(&self) -> usize { 1 }
 

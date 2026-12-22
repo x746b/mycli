@@ -95,6 +95,17 @@ pub struct Call {
     pub json: String,
     /// Set when it runs.
     pub since: Option<Instant>,
+    /// What a helper agent does: its latest calls and how many there were.
+    pub doing: Vec<(String, String)>,
+    pub steps: u32,
+}
+
+impl Call {
+    pub fn step(&mut self, step: u32, name: &str, input: &Value) {
+        self.steps = step;
+        self.doing.push((name.into(), ui::tool_summary(name, input, KEPT_COLUMNS)));
+        if self.doing.len() > 2 { self.doing.remove(0); }
+    }
 }
 
 /// Whether finished reasoning is shown in full. Ctrl+O changes it for the whole
@@ -116,6 +127,18 @@ impl Block {
             path: ui::tool_path(name, input).map(str::to_string),
             input: full_tool_output().then(|| input.to_string()),
         }
+    }
+
+    /// The report of a helper agent: one line, the text is under Ctrl+T. The
+    /// steps are not known for a resumed session.
+    pub fn helper_report(result: &str, steps: Option<u64>, duration: Option<Duration>) -> Self {
+        let mut head = match steps {
+            Some(steps) => format!("{steps} step{} · ", if steps == 1 { "" } else { "s" }),
+            None => String::new(),
+        };
+        head.push_str(&summarize_result("Agent", result, result.lines().count(), false, duration));
+        head.push_str(" · ctrl+t for the report");
+        Block::ToolResult { head, lines: Vec::new(), more: 0, is_error: false, whole: false }
     }
 
     pub fn tool_result(name: &str, result: &str, is_error: bool, duration: Option<Duration>) -> Self {
@@ -284,11 +307,15 @@ fn draw_calls(calls: &[Call]) -> String {
     let mut out = String::new();
     // Nothing runs before the answer with all calls is complete.
     let written = calls.iter().any(|call| call.since.is_some());
+    let working = calls.iter().filter(|call| call.since.is_some()).count();
     for (at, call) in calls.iter().enumerate() {
         let (icon, color) = ui::tool_style(&call.name);
         let content = ["content", "new_string"].iter().find_map(|key| crate::partial::field(&call.json, key));
         let state = match (&call.since, &content) {
-            (Some(since), _) => format!("running · {}", ui::duration(since.elapsed().as_secs())),
+            (Some(since), _) => {
+                let steps = match call.steps { 0 => String::new(), 1 => " · 1 step".into(), n => format!(" · {n} steps") };
+                format!("running · {}{steps}", ui::duration(since.elapsed().as_secs()))
+            }
             (None, _) if written || at + 1 < calls.len() => "waiting".to_string(),
             (None, Some(content)) => format!("writing · {} lines", content.lines().count()),
             (None, None) => "writing".to_string(),
@@ -300,6 +327,12 @@ fn draw_calls(calls: &[Call]) -> String {
         out.push_str(&format!("{}  {color}{BOLD}{icon} {}{RESET}  {DIM}{}  {state}{RESET}\n",
             if at == 0 { "\n" } else { "" }, call.name,
             ui::truncate(&crate::output_view::safe_text(&target), room)));
+        // With many helpers at once there is room for the latest call only.
+        for (name, summary) in call.doing.iter().skip(if working > 4 { call.doing.len().saturating_sub(1) } else { 0 }) {
+            let (icon, _) = ui::tool_style(name);
+            let summary = ui::truncate(&crate::output_view::safe_text(summary), ui::panel_width().saturating_sub(name.len() + 12));
+            out.push_str(&format!("      {DIM}{icon} {name}  {summary}{RESET}\n"));
+        }
         if let (None, Some(content), true) = (&call.since, &content, !written && at + 1 == calls.len()) {
             out.push_str(&last_lines(content, &target, WRITING_ROWS));
         }
@@ -427,11 +460,25 @@ mod tests {
     fn a_call_being_written_shows_its_end() {
         let content: String = (1..=30).map(|n| format!("x = {n}\n")).collect();
         let json = format!(r#"{{"file_path": "a.py", "content": {}}}"#, serde_json::json!(content));
-        let call = |json: &str, since| Call { id: "1".into(), name: "Write".into(), json: json.into(), since };
+        let call = |json: &str, since| Call { id: "1".into(), name: "Write".into(), json: json.into(), since, doing: Vec::new(), steps: 0 };
         let drawn = ui::strip_ansi(&draw_calls(&[call(&json[..json.len() - 8], None)]));
         assert!(drawn.contains("Write  a.py  writing · 30 lines") && drawn.contains("   29  x = 29") && !drawn.contains("x = 5\n"), "{drawn}");
         let drawn = ui::strip_ansi(&draw_calls(&[call(&json, Some(Instant::now())), call("{", None)]));
         assert!(drawn.contains("a.py  running · 0s") && !drawn.contains("x = 29") && drawn.contains("Write    waiting"), "{drawn}");
+    }
+
+    #[test]
+    fn helpers_show_their_latest_steps() {
+        let mut call = Call { id: "1".into(), name: "Agent".into(), json: r#"{"description": "find it", "prompt": "secret"}"#.into(),
+            since: Some(Instant::now()), doing: Vec::new(), steps: 0 };
+        let drawn = |calls: &[Call]| ui::strip_ansi(&draw_calls(calls));
+        assert_eq!(drawn(&[call.clone()]), "\n  ◆ Agent  find it  running · 0s\n");
+        for n in 1..=3 { call.step(n, "Bash", &serde_json::json!({ "command": format!("echo {n}") })); }
+        assert_eq!(drawn(&[call.clone()]), "\n  ◆ Agent  find it  running · 0s · 3 steps\n      ❯ Bash  echo 2\n      ❯ Bash  echo 3\n");
+        let many = drawn(&vec![call; 5]);
+        assert!(!many.contains("echo 2") && many.matches("echo 3").count() == 5);
+        let report = ui::strip_ansi(&Block::helper_report("a\nb", Some(9), Some(Duration::from_secs(31))).draw());
+        assert_eq!(report, "  ⎿ ✓ 9 steps · 2 lines · 31.0s · ctrl+t for the report\r\n");
     }
 
     #[test]

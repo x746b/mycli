@@ -384,7 +384,7 @@ impl Renderer {
         if !transcript::working() || raw_mode() { return; }
         self.flush();
         if name == TODO_TOOL { return; }
-        self.calls.push(Call { id: id.into(), name: name.into(), json: String::new(), since: None });
+        self.calls.push(Call { id: id.into(), name: name.into(), json: String::new(), since: None, doing: Vec::new(), steps: 0 });
         self.show_calls();
     }
 
@@ -396,6 +396,13 @@ impl Renderer {
                 if let Some(call) = calls.iter_mut().find(|call| call.id == id) { call.json.push_str(json); }
             }
         });
+    }
+
+    /// A helper agent began its next tool call.
+    pub fn helper_step(&mut self, id: &str, step: u32, name: &str, input: &serde_json::Value) {
+        let Some(call) = self.calls.iter_mut().find(|call| call.id == id) else { return };
+        call.step(step, name, input);
+        self.show_calls();
     }
 
     fn show_calls(&self) {
@@ -421,7 +428,7 @@ impl Renderer {
         if transcript::working() {
             // One block for the whole call, printed when it is done.
             self.pending.push((id.into(), header));
-            let running = Call { id: id.into(), name: name.into(), json: input.to_string(), since: Some(std::time::Instant::now()) };
+            let running = Call { id: id.into(), name: name.into(), json: input.to_string(), since: Some(std::time::Instant::now()), doing: Vec::new(), steps: 0 };
             match self.calls.iter_mut().find(|call| call.id == id) {
                 Some(call) => *call = running,
                 None => self.calls.push(running),
@@ -435,7 +442,7 @@ impl Renderer {
         }
     }
 
-    pub fn tool_end(&mut self, id: &str, name: &str, result: &str, is_error: bool, duration: Duration) {
+    pub fn tool_end(&mut self, id: &str, name: &str, result: &str, metadata: Option<&serde_json::Value>, is_error: bool, duration: Duration) {
         self.in_tool = false;
         if name == TODO_TOOL && !is_error && transcript::working() {
             // The list has its own place; the call itself is not worth a line.
@@ -445,7 +452,11 @@ impl Renderer {
         self.show_calls();
         if let Some(at) = self.pending.iter().position(|(call, _)| call == id) { transcript::block(self.pending.remove(at).1); }
         self.in_tool = !self.pending.is_empty();
-        transcript::block(Block::tool_result(name, result, is_error, Some(duration)));
+        transcript::block(if name == cersei_agent::agent_tool::NAME && !is_error {
+            Block::helper_report(result, metadata.and_then(|m| m.get("tool_calls")?.as_u64()), Some(duration))
+        } else {
+            Block::tool_result(name, result, is_error, Some(duration))
+        });
     }
 
     // \u{2500}\u{2500}\u{2500} Diagnostics \u{2500}\u{2500}\u{2500}

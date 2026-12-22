@@ -59,6 +59,9 @@ impl PermissionPolicy for AskCaller {
 #[derive(Clone)]
 pub(crate) struct CallerReasoning { pub effort: Option<String>, pub thinking: Option<bool> }
 
+/// Where the calling agent reports what happens.
+pub(crate) struct CallerEvents(pub tokio::sync::mpsc::Sender<AgentEvent>);
+
 /// Forgets the shell state of a helper, also when its call is dropped.
 struct Session(String);
 impl Drop for Session {
@@ -93,6 +96,10 @@ impl Tool for AgentTool {
     }
 
     async fn execute(&self, input: Value, ctx: &ToolContext) -> ToolResult {
+        self.execute_call("", input, ctx).await
+    }
+
+    async fn execute_call(&self, id: &str, input: Value, ctx: &ToolContext) -> ToolResult {
         let job: Job = match serde_json::from_value(input) {
             Ok(job) => job,
             Err(e) => return ToolResult::error(format!("Invalid input: {e}")),
@@ -117,7 +124,14 @@ impl Tool for AgentTool {
             agent.thinking_enabled = caller.thinking;
         }
 
-        let result = run(&agent, &job.prompt).await;
+        let caller = ctx.extensions.get::<CallerEvents>();
+        let mut step = 0;
+        let result = run(&agent, &job.prompt, |event| {
+            let AgentEvent::ToolStart { name, input, .. } = event else { return };
+            step += 1;
+            // Never wait for a screen that does not keep up.
+            if let Some(caller) = &caller { let _ = caller.0.try_send(AgentEvent::HelperStep { id: id.into(), step, name, input }); }
+        }).await;
         let (steps, tool_calls, outcome) = match result {
             Ok(output) if output.turns > self.max_steps => {
                 let report = agent.aside("You have used all your steps. Do not call tools. Report now what you found or changed, \
@@ -139,7 +153,7 @@ impl Tool for AgentTool {
 }
 
 /// Run to the end, reading the events: the agent waits when nobody does.
-async fn run(agent: &Agent, prompt: &str) -> cersei_types::Result<crate::AgentOutput> {
+async fn run(agent: &Agent, prompt: &str, mut seen: impl FnMut(AgentEvent) + Send) -> cersei_types::Result<crate::AgentOutput> {
     let (events, mut received) = tokio::sync::mpsc::channel::<AgentEvent>(64);
     let (_control, control) = tokio::sync::mpsc::channel(1);
     let work = crate::runner::run_agent_streaming(agent, prompt, events, control);
@@ -147,7 +161,7 @@ async fn run(agent: &Agent, prompt: &str) -> cersei_types::Result<crate::AgentOu
     loop {
         tokio::select! {
             result = &mut work => return result,
-            Some(_event) = received.recv() => {}
+            Some(event) = received.recv() => seen(event),
         }
     }
 }
@@ -278,6 +292,23 @@ mod tests {
         let metadata = result.metadata.unwrap();
         assert_eq!((metadata["steps"].as_u64(), metadata["tool_calls"].as_u64()), (Some(3), Some(3)));
         assert_eq!(metadata["helper_usage"]["input_tokens"], 40);
+    }
+
+    #[tokio::test]
+    async fn steps_are_reported_and_never_waited_for() {
+        let step = Step::Call("Bash", json!({ "command": "true" }));
+        let (tool, _) = tool(9, vec![step.clone(), step.clone(), step, Step::Say("ok".into())]);
+        let context = context(Arc::new(AllowAll));
+        let (events, mut received) = mpsc::channel(2);
+        context.extensions.insert(CallerEvents(events));
+        let call = tool.execute_call("call7", job(), &context);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(10), call).await.expect("a full channel must not block");
+        assert_eq!(result.metadata.unwrap()["tool_calls"], 3);
+        for n in 1..=2 {
+            let Some(AgentEvent::HelperStep { id, step, name, .. }) = received.recv().await else { panic!("no step {n}") };
+            assert_eq!((id.as_str(), step, name.as_str()), ("call7", n, "Bash"));
+        }
+        assert!(received.try_recv().is_err());
     }
 
     #[tokio::test]

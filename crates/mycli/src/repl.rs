@@ -1220,6 +1220,7 @@ async fn run_prompt(
             }
             AgentEvent::ToolInputStart { id, name } => renderer.tool_input_start(&id, &name),
             AgentEvent::ToolInputDelta { id, partial_json } => renderer.tool_input(&id, &partial_json),
+            AgentEvent::HelperStep { id, step, name, input } => renderer.helper_step(&id, step, &name, &input),
             AgentEvent::ToolStart { id, name, input } => renderer.tool_start(&id, &name, &input),
             AgentEvent::ToolEnd {
                 id,
@@ -1231,7 +1232,7 @@ async fn run_prompt(
                 ..
             } => {
                 crate::output_view::record(&name, &result, metadata.as_ref(), is_error, duration);
-                renderer.tool_end(&id, &name, &result, is_error, duration);
+                renderer.tool_end(&id, &name, &result, metadata.as_ref(), is_error, duration);
             },
             AgentEvent::Error(msg) => {
                 // An interrupted turn surfaces as an error from the runner;

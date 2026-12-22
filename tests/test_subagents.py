@@ -7,6 +7,7 @@ server; nothing touches the user's own terminals.
 import http.server
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -177,6 +178,12 @@ def main():
             finished()
             text = screen()
             if '--show' in sys.argv: print(text)
+            new = text.split('/tools full')[-1]
+            assert new.count('ctrl+t for the report') == 3 and new.count(' 1 step · ') == 3 and 'REPORT first' not in new, text
+            key('C-t')
+            wait_for(lambda: 'REPORT third' in screen(), 'report in the viewer')
+            key('q')
+            time.sleep(.3)
             messages = bodies(False)[-1]['messages']
             results = [m['content'] for m in messages if m['role'] == 'tool']
             assert results == ['REPORT first', 'REPORT second', 'REPORT third'], results
@@ -186,6 +193,35 @@ def main():
             assert text.index('◆ Agent  first') < text.index('◆ Agent  second') < text.index('◆ Agent  third')
             server.per_job = {}
             print('PASS: two helpers work at once, questions queue up, reports keep their order')
+
+            # What helpers do is visible while they do it.
+            slow = [('Bash', {'command': f'echo step{n}; sleep {pause}'}) for n, pause in ((1, 0), (2, 0), (3, 2.5))]
+            server.per_job = {'slow one': slow, 'other': [('Read', {'file_path': 'facts.txt'}), ('Bash', {'command': 'sleep 1.5'})], 'late': []}
+            load([], jobs=('slow one', 'other', 'late'))
+            new_conversation('medium')
+            go()
+            wait_for(lambda: 'enter confirm' in screen(), 'question')
+            time.sleep(.3)
+            key('Right')
+            key('Enter')  # Bash: don't ask again
+            wait_for(lambda: '3 steps' in screen() and 'sleep 1.5' in screen(), 'both helpers')
+            text = screen()
+            if '--show' in sys.argv: print(text)
+            block = text[text.rindex('◆ Agent  slow one'):text.rindex('working ·')]
+            lines = [line.strip() for line in block.splitlines() if line.strip()]
+            assert re.fullmatch(r'◆ Agent  slow one  running · \d+s · 3 steps', lines[0]), block
+            assert lines[1].startswith('❯ Bash  echo step2') and lines[2].startswith('❯ Bash  echo step3'), block
+            assert re.fullmatch(r'◆ Agent  other  running · \d+s · 2 steps', lines[3]) and lines[4].startswith('◇ Read  facts.txt'), block
+            assert lines[6] == '◆ Agent  late  waiting', block
+            tm('resize-window', '-t', 'main', '-x', '70', '-y', '30')
+            time.sleep(.3)
+            assert screen().split(' › go')[-1].count('◆ Agent') == 3, screen()
+            tm('resize-window', '-t', 'main', '-x', '110', '-y', '45')
+            finished()
+            text = screen().split(' › go')[-1]
+            assert '3 steps · ' in text and '0 steps · ' in text and 'echo step' not in text, text
+            server.per_job = {}
+            print('PASS: the latest steps of each helper show live, then one line stays')
 
             load([], jobs=[f'job {n}' for n in range(10)])
             new_conversation('medium')

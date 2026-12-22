@@ -1,6 +1,6 @@
 # MyCLI 3.2.0: subagents
 
-Status: decided with the user 2026-12-22. Steps 1 and 2 are done; `subagents` is 0 and in
+Status: decided with the user 2026-12-22. Steps 1 to 3 are done; `subagents` is 0 and in
 no menu until the rest is. Replaces
 `multi-agent-support-plan.md` for now: no teams, messages or crews.
 
@@ -37,7 +37,8 @@ Finished, one line each, with the full report under Ctrl+T:
   the line says that the user is authorized.
 - **Safety:** same sandbox and the same approval questions. The question names
   the helper that asks. "Don't ask again" counts for the session, as today.
-- **Limits:** 20 steps and 8 helpers per answer. A helper at its limit reports
+- **Limits:** 20 answers of the model per helper, each of which may hold several tool
+  calls (the steps on screen), and 8 helpers per answer of the main agent. A helper at its limit reports
   what it has.
 - **How many at once:** `subagents = 2`, in `/settings` as off, 1, 2, 3, 4, 6, 8,
   or `/set subagents <n>`. Further ones wait. Offered with medium and full tools,
@@ -79,9 +80,11 @@ test run, or write a lot. Dense models are expected to gain less; not measured.
    agent would need.
 2. Done. Running several at once, and the queue for questions. After an answer, key
    presses are ignored for 0.4 s, so a double press cannot answer the next question.
-3. Live blocks, final line, Ctrl+T, replay when a session is resumed.
+3. Done. Live blocks, final line, Ctrl+T, replay when a session is resumed.
 4. Setting, `/set`, help, docs.
-5. Measure with Qwen4: does it use helpers for big searches and leave small tasks
+5. Seen in a trial: asked for two helpers in one answer, Qwen4 started them one after
+   the other, in two answers. Improve the tool description.
+   Measure with Qwen4: does it use helpers for big searches and leave small tasks
    alone, are results as good, and how much smaller is the main context?
 
 ## Risks

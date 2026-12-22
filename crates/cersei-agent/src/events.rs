@@ -23,6 +23,14 @@ pub enum AgentEvent {
         name: String,
         id: String,
     },
+    /// A helper agent begins a tool call. `id` is the call that started the
+    /// helper, `step` counts the helper's tool calls. For display only.
+    HelperStep {
+        id: String,
+        step: u32,
+        name: String,
+        input: serde_json::Value,
+    },
     /// The next piece of its input, as unfinished JSON.
     ToolInputDelta {
         id: String,

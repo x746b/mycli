@@ -285,11 +285,11 @@ fn fit_request_measured(messages: &mut [Message], tools: &[ToolDefinition], syst
     Ok(())
 }
 
-async fn execute_cancellable(tool: &dyn cersei_tools::Tool, input: serde_json::Value,
+async fn execute_cancellable(tool: &dyn cersei_tools::Tool, id: &str, input: serde_json::Value,
     ctx: &ToolContext, cancel: &tokio_util::sync::CancellationToken) -> ToolResult {
     tokio::select! {
         _ = cancel.cancelled() => ToolResult::error("Tool execution cancelled"),
-        result = tool.execute(input, ctx) => result,
+        result = tool.execute_call(id, input, ctx) => result,
     }
 }
 
@@ -338,9 +338,9 @@ async fn run_tool(agent: &Agent, tool_ctx: &ToolContext, turn: u32, cost: f64,
                         ToolResult::error(format!("Blocked by hook: {}", reason))
                     }
                     HookAction::ModifyInput(new_input) => {
-                        execute_cancellable(tool.as_ref(), new_input, tool_ctx, &agent.cancel_token).await
+                        execute_cancellable(tool.as_ref(), tool_id, new_input, tool_ctx, &agent.cancel_token).await
                     }
-                    _ => execute_cancellable(tool.as_ref(), tool_input.clone(), tool_ctx, &agent.cancel_token).await,
+                    _ => execute_cancellable(tool.as_ref(), tool_id, tool_input.clone(), tool_ctx, &agent.cancel_token).await,
                 }
             }
             PermissionDecision::Deny(reason) => {
@@ -453,6 +453,8 @@ async fn run_agent_streaming_inner(
     tool_ctx.extensions.insert(crate::agent_tool::CallerReasoning {
         effort: agent.reasoning_effort.clone(), thinking: agent.thinking_enabled,
     });
+
+    tool_ctx.extensions.insert(crate::agent_tool::CallerEvents(event_tx.clone()));
 
     // Agentic loop
     loop {
