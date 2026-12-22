@@ -677,6 +677,8 @@ fn started_line() -> String {
     }
 }
 
+pub fn running() -> bool { AUDIT.lock().as_ref().is_some_and(|a| a.ran.is_none()) }
+
 /// For the status line.
 pub fn badge() -> Option<String> {
     let guard = AUDIT.try_lock()?;

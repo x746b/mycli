@@ -26,6 +26,7 @@ clap = { version = "4", features = ["derive"] }
 # Terminal
 crossterm = "0.28"
 termimad = "0.30"
+ratatui = { version = "0.29", default-features = false, features = ["crossterm"] }
 syntect = { version = "5.3", default-features = false, features = ["default-fancy"] }
 unicode-width = { workspace = true }
 similar = { workspace = true }
@@ -36,6 +37,7 @@ nix = { workspace = true }
 
 # Config
 toml = { workspace = true }
+toml_edit = "0.22"
 dirs = { workspace = true }
 glob = { workspace = true }
 

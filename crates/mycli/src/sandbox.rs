@@ -93,12 +93,18 @@ pub fn from_cli(off: bool, allow: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn allow_dir(dir: &str, base: &Path) -> Result<PathBuf> {
+/// A directory the user names, if it may be opened to the model.
+pub fn directory(dir: &str, base: &Path) -> Result<PathBuf> {
     let home = dirs::home_dir().unwrap_or_default();
     let path = if dir == "~" || dir.starts_with("~/") { expand(dir, &home) } else { base.join(dir) };
     let path = path.canonicalize().map_err(|e| anyhow!("{dir}: {e}"))?;
     anyhow::ensure!(path.is_dir(), "{dir} is not a directory");
     anyhow::ensure!(!home.starts_with(&path), "{} contains your whole home directory; use /sandbox off instead", path.display());
+    Ok(path)
+}
+
+fn allow_dir(dir: &str, base: &Path) -> Result<PathBuf> {
+    let path = directory(dir, base)?;
     let mut session = SESSION.lock();
     if !session.write.contains(&path) { session.write.push(path.clone()); }
     Ok(path)

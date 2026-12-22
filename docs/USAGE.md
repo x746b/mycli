@@ -232,6 +232,29 @@ mycli -p redteam -t full -m orcarouter_Qwen3.8-27B-Uncensored "cybersec prompt"
 | `--view <file>` | Read a markdown file, rendered, in a pager |
 | `--version` | Print version and exit |
 
+### Settings menu
+
+`/settings` opens all settings in a menu for mouse or keyboard. While it is open mycli has the
+mouse; afterwards your terminal has it again, for selecting text and clicking links.
+
+| Key | |
+|---|---|
+| Click, or `↑` `↓` `Tab` | Move |
+| `←` `→` | Change the value |
+| `Enter` or `Space` | Toggle, open a list (type to filter), or edit a field |
+| `a` | Apply to this session |
+| `s` | Apply and save |
+| `Esc` | Cancel |
+
+Applying runs the matching commands, such as `/persona redteam`, and prints them. Switching the
+model, persona or tools starts a new conversation, and the menu says so first. Other settings
+keep it; `/set` changes those from the prompt.
+
+Saving changes only the edited values in the global `config.toml`, keeps your comments, and
+leaves the previous version in `config.toml.bak`. While a `[local.<name>]` or `[cloud.<name>]`
+profile is active, a value that profile sets is changed in the profile. A reasoning level for a
+local model is saved as that model's preset. API keys are shown only as set or not set.
+
 ### Sandbox
 
 The model's commands and file tools are limited to the project, by default and for every
@@ -364,6 +387,8 @@ existing files and directories and never runs them; `[open]` in a project config
 | `/tasks [list]` | List background commands (medium/full) |
 | `/tasks output <id>` | Read current background output and exit status |
 | `/tasks stop <id>` / `/tasks stop all` | Stop one or all background commands |
+| `/settings` | All settings in a clickable menu; apply to the session or save |
+| `/set <name> <value>` | Change `max_turns`, `max_tokens`, `web_search`, `network` or `mcp:<server>` and keep the conversation |
 | `/audit` | Show what left the local lab; `on [time]`, `off`, `only`/`except <address>` |
 | `/sandbox` | Show what the model can reach; `on`, `off` and `allow <dir>` change it for this session |
 | `/persona [name]` | Pick or switch to any configured persona |

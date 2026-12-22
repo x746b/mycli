@@ -774,7 +774,8 @@ mod tests {
             // never be a live sleeping process after stop has acknowledged exit.
             #[cfg(target_os = "linux")]
             if let Ok(stat) = std::fs::read_to_string(format!("/proc/{descendant}/stat")) {
-                assert_eq!(stat.rsplit_once(") ").unwrap().1.chars().next(), Some('Z'));
+                // Z is a zombie, X one that is being removed right now.
+                assert!(stat.rsplit_once(") ").unwrap().1.starts_with(['Z', 'X']), "{stat}");
             }
         }
         tokio::time::sleep(Duration::from_millis(600)).await;

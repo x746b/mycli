@@ -166,6 +166,17 @@ pub const GROUPS: &[Group] = &[
             usages: &[usage!("/usage", "Show balances for configured cloud providers")], notes: &[] },
     ]},
     Group { title: "Session control", commands: &[
+        Command { name: "settings", aliases: &[], summary: "All settings in a clickable menu",
+            usages: &[usage!("/settings", "Change settings for this session, or save them to config.toml")],
+            notes: &["Mouse or keyboard: arrows and Tab move, left/right change, Enter edits, a applies, s saves, Esc cancels."] },
+        Command { name: "set", aliases: &[], summary: "Change one setting, keeping the conversation",
+            usages: &[
+                usage!("/set max_turns <n>", "Steps the model may take for one prompt"),
+                usage!("/set max_tokens <n>", "Tokens per answer"),
+                usage!("/set web_search on|off", "Offer the local server's web search"),
+                usage!("/set network auto|on|off", "Network inside the sandbox"),
+                usage!("/set mcp:<server> on|off", "Load an MCP server (full tools only)"),
+            ], notes: &[] },
         Command { name: "help", aliases: &["h"], summary: "This overview",
             usages: &[
                 usage!("/help", "List commands"),

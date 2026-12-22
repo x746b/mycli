@@ -316,6 +316,8 @@ impl MyHelper {
                 "/grade",
                 "/tools",
                 "/tasks",
+                "/settings",
+                "/set",
                 "/sandbox",
                 "/audit",
                 "/mcp",
@@ -1407,6 +1409,8 @@ enum CommandResult {
     Thinking(String),
     Reasoning(String),
     LaunchBenchmark(Vec<String>),
+    Settings,
+    Set(String),
 }
 
 fn benchmark_script() -> Option<PathBuf> {
@@ -1673,6 +1677,8 @@ fn handle_command(cmd: &str, args: &str, config: &Config, current_model: &str, p
                 }
             }
         }
+        "settings" => CommandResult::Settings,
+        "set" => CommandResult::Set(args.trim().to_string()),
         "audit" => {
             match crate::audit::slash(args.trim(), config) {
                 Ok(output) => { eprint!("{output}"); status::draw(); }
@@ -2153,6 +2159,8 @@ pub async fn run(cli: Cli, config: Config) -> anyhow::Result<()> {
     if !agent.messages().is_empty() { status::after_compaction(agent.context_estimate()); }
     status::draw();
 
+    // Commands chosen in /settings, run as if they had been typed.
+    let mut queued = std::collections::VecDeque::<String>::new();
     loop {
         if crate::output_view::take_requested() { crate::output_view::show(); }
         for notice in crate::background::MANAGER.notices(&session.snapshot().metadata.id) {
@@ -2162,16 +2170,21 @@ pub async fn run(cli: Cli, config: Config) -> anyhow::Result<()> {
             renderer.notice(&notice);
         }
         if let Some(report) = crate::audit::take_finished() { eprint!("{report}"); }
-        prompt_open();
+        let command = queued.pop_front();
+        if command.is_none() { prompt_open(); }
         // Anything typed while the model was working was consumed by the key
         // watcher; put it back so type-ahead survives.
-        let pending = keys::take_typeahead();
-        let read = if pending.is_empty() {
+        let pending = if command.is_none() { keys::take_typeahead() } else { String::new() };
+        let from_menu = command.is_some();
+        let read = if let Some(command) = command {
+            eprintln!("  {DIM}{command}{RESET}");
+            Ok(command)
+        } else if pending.is_empty() {
             editor.readline(&prompt_line())
         } else {
             editor.readline_with_initial(&prompt_line(), (&pending, ""))
         };
-        prompt_close();
+        if !from_menu { prompt_close(); }
         let mut input = match read {
             Ok(line) => line.trim().to_string(),
             Err(ReadlineError::Eof) | Err(ReadlineError::Interrupted) => break,
@@ -2530,6 +2543,41 @@ pub async fn run(cli: Cli, config: Config) -> anyhow::Result<()> {
                     agent.set_reasoning_effort(effort.clone());
                     remember_reasoning(&mut config, &current_model, effort);
                     renderer.notice(&format!("reasoning effort → {}", config.reasoning_effort.as_deref().unwrap_or("default")));
+                }
+                CommandResult::Settings => {
+                    // The local server's models, also while a cloud one is active.
+                    let fresh = config::load_for_dir(&config.working_dir);
+                    let key = if fresh.api_key.is_empty() { "mycli" } else { &fresh.api_key };
+                    let models = list_omlx_models(&fresh.base_url, key);
+                    let facts = crate::settings::Facts { config: &config, model: &current_model, models, prompts: &prompts };
+                    match crate::settings::open(facts) {
+                        Ok(Some(changes)) => {
+                            match changes.saved {
+                                Some(Ok(message)) if !message.is_empty() => renderer.notice(&message),
+                                Some(Err(error)) => renderer.error(&format!("Not saved: {error:#}")),
+                                _ => {}
+                            }
+                            queued.extend(changes.commands);
+                        }
+                        Ok(None) => renderer.notice("Settings unchanged"),
+                        Err(error) => renderer.error(&format!("{error:#}")),
+                    }
+                }
+                CommandResult::Set(args) => {
+                    let mut next_config = config.clone();
+                    if let Err(error) = crate::settings::set(&mut next_config, &args) {
+                        renderer.notice(&error.to_string());
+                        continue;
+                    }
+                    match build_agent(&mut next_config, &prompts, &skills, CancellationToken::new()).await {
+                        Ok((mut next_agent, _)) => {
+                            session.attach(&mut next_agent, true);
+                            agent = next_agent;
+                            config = next_config;
+                            renderer.notice(&format!("{args} {DIM}(conversation kept){RESET}"));
+                        }
+                        Err(error) => renderer.error(&format!("Unchanged: {error:#}")),
+                    }
                 }
                 CommandResult::LaunchBenchmark(args) => launch_benchmark(&args, &mut renderer),
                 CommandResult::Continue => {}
