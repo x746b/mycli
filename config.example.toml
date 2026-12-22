@@ -188,6 +188,10 @@ model = "gpt-5.4"
 # [sandbox.personas.redteam]
 # write = ["~/loot"]
 
+# ─── Start with a profile instead of `model` (global config only) ─────────────
+# Put this above the first [table]. /settings writes it with "Set as default".
+# default_profile = "local.qwen4"    # or "cloud.kimi"; -m, --local, --cloud win
+
 # ─── Audit (/audit; global config only) ──────────────────────────────────────
 # [audit]
 # on_start = false                  # record in every session

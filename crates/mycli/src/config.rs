@@ -232,6 +232,10 @@ pub struct Config {
     /// tunnel: chat templates are then read over ssh for reasoning discovery.
     /// Honoured only in the global config, never in a project config.
     pub omlx_ssh: Option<String>,
+    /// Profile to start with, `local.<name>` or `cloud.<name>`, as if given
+    /// with --local or --cloud. Unset starts with `model`. Global config only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_profile: Option<String>,
     pub temperature: Option<f32>,
     pub top_p: Option<f32>,
     pub min_p: Option<f32>,
@@ -354,6 +358,7 @@ impl Default for Config {
             local: BTreeMap::new(),
             skill_paths: None,
             omlx_ssh: None,
+            default_profile: None,
             temperature: None,
             top_p: None,
             min_p: None,
@@ -890,6 +895,10 @@ pub fn load_for_dir(directory: &Path) -> Config {
 /// `[open]` would run its commands on a click. `[sandbox]` guards against it.
 fn load_project_toml(path: &Path) -> Option<Config> {
     let mut loaded = load_toml(path)?;
+    // Opening a repository must not send the conversation to another provider.
+    if loaded.default_profile.take().is_some() {
+        eprintln!("Warning: default_profile is ignored in project config; set it in {}", global_config_path().display());
+    }
     if loaded.omlx_ssh.take().is_some() {
         eprintln!("Warning: omlx_ssh is ignored in project config; set it in {}", global_config_path().display());
     }
@@ -970,6 +979,7 @@ fn merge(base: &mut Config, overlay: Config) {
     if overlay.audit != defaults.audit { base.audit = overlay.audit; }
     if overlay.sandbox != defaults.sandbox { base.sandbox = overlay.sandbox; }
     if overlay.open != defaults.open { base.open = overlay.open; }
+    if overlay.default_profile.is_some() { base.default_profile = overlay.default_profile; }
     if overlay.omlx_ssh.is_some() { base.omlx_ssh = overlay.omlx_ssh; }
     // Merge whole server definitions by name, independently of input syntax.
     // Project entries (including enabled=false) replace global definitions.
@@ -1008,6 +1018,22 @@ fn apply_env(config: &mut Config) {
         if let Ok(v) = std::env::var("OMLX_API_KEY") {
             config.api_key = v;
         }
+    }
+}
+
+/// Fill in `default_profile` where the command line and the environment leave
+/// the choice open.
+pub fn apply_default_profile(cli: &mut Cli, config: &Config) {
+    let Some(profile) = &config.default_profile else { return };
+    let chosen = cli.local.is_some() || cli.cloud.is_some() || cli.model.is_some() || cli.base_url.is_some()
+        || cli.resume.is_some() || cli.discover_reasoning.is_some()
+        || ["MYCLI_MODEL", "MYCLI_PROVIDER", "MYCLI_BASE_URL"].iter().any(|name| std::env::var_os(name).is_some());
+    if chosen { return; }
+    match profile.split_once('.') {
+        Some(("local", name)) if config.local.contains_key(name) => cli.local = Some(name.into()),
+        Some(("cloud", name)) if config.resolve_cloud(name).is_some() => cli.cloud = Some(name.into()),
+        // A renamed or deleted profile must not keep mycli from starting.
+        _ => eprintln!("Warning: default_profile '{profile}' does not exist; starting with the local model"),
     }
 }
 
@@ -1104,6 +1130,22 @@ pub fn resolve_tool_tier(config: &Config) -> &str {
 mod cloud_override_tests {
     use super::*;
     use clap::Parser;
+
+    #[test]
+    fn a_default_profile_yields_to_the_command_line() {
+        let mut config: Config = toml::from_str("[local.big]\nmodel = 'big'\n[cloud.kimi]\napi_key = 'k'\n").unwrap();
+        let mut start = |default: &str, args: &[&str]| {
+            config.default_profile = Some(default.into());
+            let mut cli = Cli::parse_from([&["mycli"], args].concat());
+            apply_default_profile(&mut cli, &config);
+            (cli.local, cli.cloud)
+        };
+        assert_eq!(start("local.big", &[]), (Some("big".into()), None));
+        assert_eq!(start("cloud.kimi", &["fix it"]), (None, Some("kimi".into())));
+        assert_eq!(start("cloud.kimi", &["-m", "alpha"]), (None, None));
+        assert_eq!(start("cloud.kimi", &["--local", "big"]), (Some("big".into()), None));
+        for gone in ["local.gone", "cloud.gone", "nonsense"] { assert_eq!(start(gone, &[]), (None, None)); }
+    }
 
     #[test]
     fn reasoning_profile_default_and_cli_precedence() {

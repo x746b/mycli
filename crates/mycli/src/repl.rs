@@ -2549,7 +2549,7 @@ pub async fn run(cli: Cli, config: Config) -> anyhow::Result<()> {
                     let fresh = config::load_for_dir(&config.working_dir);
                     let key = if fresh.api_key.is_empty() { "mycli" } else { &fresh.api_key };
                     let models = list_omlx_models(&fresh.base_url, key);
-                    let facts = crate::settings::Facts { config: &config, model: &current_model, models, prompts: &prompts };
+                    let facts = crate::settings::Facts { config: &config, model: &current_model, models, default_model: &fresh.model, prompts: &prompts };
                     match crate::settings::open(facts) {
                         Ok(Some(changes)) => {
                             match changes.saved {

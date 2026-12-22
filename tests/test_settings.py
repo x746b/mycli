@@ -42,6 +42,9 @@ api_key = "TEST-SECRET"
 context_window = 32768
 max_tokens = 2048
 tool_tier = "simple"
+
+[local.big]
+model = "big-model"
 '''
 
 
@@ -116,6 +119,7 @@ def main():
 
             command('/settings')
             click('○ beta')
+            click('○ off')  # Set as default
             wait_for('starts a new conversation')
             click('Assistant')
             click('○ medium')
@@ -137,9 +141,24 @@ def main():
             tm('send-keys', '-t', 'main', 'C-c')
             wait_for('Settings unchanged')
             ask('FOURTH QUESTION')  # Ctrl+C closed the menu, not mycli
+            command('/settings')
+            click('beta ▾' if 'beta ▾' in screen() else '○ big')
+            click('○ off')  # Set as default
+            click('Apply  a')
+            wait_for('Switched to big-model')
+            assert 'default_profile = "local.big"' in config.read_text() and 'model = "beta"   # the fast one' in config.read_text()
+            command('/quit')
+            wait_for('Keep this session')
+            tm('send-keys', '-t', 'main', '-l', 'n')
+            tm('send-keys', '-t', 'main', 'Enter')
+            for args, model in (([], 'big-model'), (['-m', 'alpha'], 'alpha')):
+                server.requests.clear()
+                subprocess.run([str(BINARY), *args, 'go'], cwd=project, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=20, check=True)
+                assert server.requests[-1]['model'] == model
+            print('PASS: a ticked default is saved, used at the next start, and yields to -m')
             print('PASS: keys are not shown; Ctrl+C only closes the menu')
         finally:
-            tm('kill-server')
+            subprocess.run(['tmux', '-S', socket, 'kill-server'], env=env, capture_output=True)
     server.shutdown()
 
 

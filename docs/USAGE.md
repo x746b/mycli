@@ -250,6 +250,10 @@ Applying runs the matching commands, such as `/persona redteam`, and prints them
 model, persona or tools starts a new conversation, and the menu says so first. Other settings
 keep it; `/set` changes those from the prompt.
 
+**Set as default**, below the model, makes mycli start with that model, profile or cloud provider
+from now on, whichever button you use. Without the tick a switch lasts for the session. The
+choice is stored as `model` or `default_profile`; `-m`, `--local` and `--cloud` still win.
+
 Saving changes only the edited values in the global `config.toml`, keeps your comments, and
 leaves the previous version in `config.toml.bak`. While a `[local.<name>]` or `[cloud.<name>]`
 profile is active, a value that profile sets is changed in the profile. A reasoning level for a

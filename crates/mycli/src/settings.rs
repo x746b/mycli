@@ -18,6 +18,8 @@ pub struct Facts<'a> {
     pub config: &'a Config,
     pub model: &'a str,
     pub models: Vec<String>,
+    /// `model` in the config files, which the active one may differ from.
+    pub default_model: &'a str,
     pub prompts: &'a Prompts,
 }
 
@@ -32,7 +34,7 @@ fn pairs<'a>(options: impl IntoIterator<Item = (&'a str, &'a str)>) -> Vec<(Stri
 }
 
 fn build(facts: &Facts) -> Menu {
-    let Facts { config, model, models, prompts } = facts;
+    let Facts { config, model, models, prompts, default_model } = facts;
     let current = match config.provider.as_str() {
         "omlx" => format!("model {model}"),
         provider => match provider.strip_prefix("local:") { Some(name) => format!("local {name}"), None => format!("cloud {provider}") },
@@ -51,8 +53,14 @@ fn build(facts: &Facts) -> Menu {
     levels.extend(config.reasoning_choices(model).into_iter().filter(|l| l != "default").map(|l| (l.clone(), l)));
     let effort = config.reasoning_effort.as_deref().unwrap_or("default");
 
+    let default = match (&config.default_profile, *default_model) {
+        (Some(profile), _) => profile.clone(),
+        (None, "") => "the first local model".into(),
+        (None, model) => model.into(),
+    };
     let model_items = vec![
         Item::new("model", "Model", "Local models, your [local] profiles and cloud providers. A switch also loads that model's own settings.", Value::choice(choices, &current)).resets(),
+        Item::new("default", "Set as default", format!("Tick to start mycli with the model above from now on. Default now: {default}."), Value::Toggle(false)),
         Item::new("reasoning", "Reasoning", if levels.len() > 1 { "How hard the model thinks. Saved as this model's starting level." } else { "No levels are known for this model. /reasoning discover reads them from a local model." }, Value::choice(levels, effort)),
         Item::new("thinking", "Show thinking", "Print the model's reasoning. Off also turns thinking off where a local model supports it.", Value::Toggle(crate::render::thinking_visible())),
         Item::new("max_turns", "Max turns", "Steps the model may take for one prompt.", Value::Number { value: config.max_turns.into(), min: 1, max: 1000, step: 5 }),
@@ -140,7 +148,9 @@ pub fn open(facts: Facts) -> Result<Option<Changes>> {
     let outcome = crate::menu::run(&mut menu)?;
     if outcome == Outcome::Cancel || menu.changed().next().is_none() { return Ok(None); }
     let saving = outcome == Outcome::Save;
-    let saved = saving.then(|| save(&menu, facts.config, &config::global_config_path()));
+    // Ticking the default means saving it, whichever button follows.
+    let set_default = menu.item("default").is_some_and(Item::changed);
+    let saved = (saving || set_default).then(|| save(&menu, facts.config, &config::global_config_path(), !saving));
     let mut commands = commands(&menu, saving, facts.config);
     if !saving {
         for item in menu.changed().filter(|i| matches!(i.id.as_str(), "audit_start" | "links")) {
@@ -195,20 +205,27 @@ fn put(document: &mut DocumentMut, path: &[&str], value: impl Into<toml_edit::Va
     Ok(())
 }
 
-fn edit(document: &mut DocumentMut, menu: &Menu, config: &Config) -> Result<Vec<String>> {
+fn edit(document: &mut DocumentMut, menu: &Menu, config: &Config, only_default: bool) -> Result<Vec<String>> {
     let mut skipped = Vec::new();
     // A profile's own setting outranks the general one, so change it there.
     let profile: Option<[&str; 2]> = config.provider.strip_prefix("local:").map(|n| ["local", n])
         .or_else(|| (config.provider != "omlx").then_some(["cloud", &config.provider]));
     let switching = menu.item("model").is_some_and(Item::changed);
-    for item in menu.changed() {
+    for item in menu.changed().filter(|item| !only_default || item.id == "default") {
         let text = item.value.text();
         let on = item.value == Value::Toggle(true);
         let (key, value): (&str, toml_edit::Value) = match item.id.as_str() {
             "model" => {
-                match text.strip_prefix("model ") {
-                    Some(model) => put(document, &["model"], model)?,
-                    None => skipped.push("the model: config.toml can only start with a local model; use mycli --local or --cloud".into()),
+                if !menu.item("default").is_some_and(Item::changed) { skipped.push("the model, it is for this session. Tick \"Set as default\" to start with it".into()); }
+                continue;
+            }
+            "default" => {
+                let choice = menu.item("model").map(|i| i.value.text()).unwrap_or_default();
+                match choice.split_once(' ') {
+                    Some(("model", model)) => { put(document, &["model"], model)?; document.remove("default_profile"); }
+                    Some(("cloud", name)) if config.resolve_cloud(name).is_none_or(|c| c.api_key.is_empty()) => skipped.push(format!("the default: {name} has no API key, so mycli could not start with it")),
+                    Some((kind, name)) => put(document, &["default_profile"], format!("{kind}.{name}"))?,
+                    None => {}
                 }
                 continue;
             }
@@ -260,7 +277,7 @@ fn edit(document: &mut DocumentMut, menu: &Menu, config: &Config) -> Result<Vec<
 }
 
 /// Write the changed settings to `path`, keeping the previous file beside it.
-fn save(menu: &Menu, config: &Config, path: &Path) -> Result<String> {
+fn save(menu: &Menu, config: &Config, path: &Path, only_default: bool) -> Result<String> {
     // Replace the file a link points to, not the link.
     let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     let old = match std::fs::read_to_string(&path) {
@@ -269,7 +286,7 @@ fn save(menu: &Menu, config: &Config, path: &Path) -> Result<String> {
         Err(error) => return Err(error).with_context(|| path.display().to_string()),
     };
     let mut document: DocumentMut = old.as_deref().unwrap_or("").parse().map_err(|_| anyhow!("{} is not valid TOML; nothing was saved", path.display()))?;
-    let skipped = edit(&mut document, menu, config)?;
+    let skipped = edit(&mut document, menu, config, only_default)?;
     let text = document.to_string();
     let mut message = String::new();
     if old.as_deref() != Some(&text) {
@@ -324,7 +341,7 @@ args = ["--token", "SECRET-ARG"]
 
     fn prompts() -> Prompts { Prompts::startup() }
     fn menu(config: &Config) -> Menu {
-        build(&Facts { config, model: "alpha", models: vec!["alpha".into(), "beta".into(), "bad\nname".into()], prompts: &prompts() })
+        build(&Facts { config, model: "alpha", models: vec!["alpha".into(), "beta".into(), "bad\nname".into()], default_model: "alpha", prompts: &prompts() })
     }
     fn config() -> Config { let mut c: Config = toml::from_str(FILE).unwrap(); c.working_dir = "/".into(); c }
 
@@ -366,12 +383,13 @@ args = ["--token", "SECRET-ARG"]
         let mut m = menu(&config);
         click(&mut m, "alpha ▾");
         click(&mut m, " beta ");
+        click(&mut m, "○ off");
         click(&mut m, " + ");
         click(&mut m, "Sandbox");
         click(&mut m, "○ on");
         click(&mut m, "MCP");
         click(&mut m, "● on");
-        let message = save(&m, &config, &path).unwrap();
+        let message = save(&m, &config, &path, false).unwrap();
         assert!(message.contains("config.toml.bak"), "{message}");
         let text = std::fs::read_to_string(&path).unwrap();
         let expected = FILE.replace("\"alpha\"", "\"beta\"").replace("api_key = \"SECRET-LOCAL\"\n", "api_key = \"SECRET-LOCAL\"\nmax_turns = 35\n")
@@ -393,11 +411,32 @@ args = ["--token", "SECRET-ARG"]
         click(&mut m, " ▾");
         click(&mut m, " redteam");
         let mut document: DocumentMut = FILE.parse().unwrap();
-        assert!(edit(&mut document, &m, &config).unwrap().is_empty());
+        assert!(edit(&mut document, &m, &config, false).unwrap().is_empty());
         assert_eq!(document["local"]["big"]["persona"].as_str(), Some("redteam"));
         assert!(document.get("persona").is_none());
         // The profile does not set this one, so the general setting applies.
         assert_eq!(document["max_turns"].as_integer(), Some(35));
+    }
+
+    #[test]
+    fn the_default_changes_only_when_ticked() {
+        let config = config();
+        let edited = |choice: &str, tick: bool, only: bool| {
+            let mut m = menu(&config);
+            click(&mut m, "alpha ▾");
+            click(&mut m, choice);
+            if tick { click(&mut m, "○ off"); }
+            click(&mut m, " + ");
+            let mut document: DocumentMut = format!("default_profile = \"local.old\"\n{FILE}").parse().unwrap();
+            let skipped = edit(&mut document, &m, &config, only).unwrap();
+            (document["model"].as_str().unwrap().to_string(), document.get("default_profile").and_then(|v| v.as_str()).map(String::from), document.get("max_turns").is_some(), skipped.len())
+        };
+        let old = Some("local.old".to_string());
+        assert_eq!(edited(" beta ", false, false), ("alpha".into(), old, true, 1));
+        assert_eq!(edited(" beta ", true, false), ("beta".into(), None, true, 0));
+        // "Apply to this session" writes the default and nothing else.
+        assert_eq!(edited("big · profile", true, true), ("alpha".into(), Some("local.big".into()), false, 0));
+        assert_eq!(edited("kimi · cloud", true, true), ("alpha".into(), Some("cloud.kimi".into()), false, 0));
     }
 
     #[test]
@@ -408,10 +447,10 @@ args = ["--token", "SECRET-ARG"]
         click(&mut m, " + ");
         let path = dir.path().join("config.toml");
         std::fs::write(&path, "model = [").unwrap();
-        assert!(save(&m, &config, &path).is_err());
+        assert!(save(&m, &config, &path, false).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "model = [");
         let path = dir.path().join("new/config.toml");
-        save(&m, &config, &path).unwrap();
+        save(&m, &config, &path, false).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "max_turns = 35\n");
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
     }

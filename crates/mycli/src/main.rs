@@ -134,7 +134,7 @@ pub struct Cli {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let _output_cleanup = cersei_tools::output::ArchiveCleanup;
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
     #[cfg(unix)]
     {
         let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -149,6 +149,7 @@ async fn main() -> anyhow::Result<()> {
 
     sandbox::from_cli(cli.no_sandbox, &cli.allow)?;
     let mut cfg = config::load();
+    config::apply_default_profile(&mut cli, &cfg);
     config::apply_cli_overrides(&cli, &mut cfg)?;
 
     if cli.show_config {
