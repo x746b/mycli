@@ -334,11 +334,32 @@ impl Completer for MyHelper {
 
 impl Hinter for MyHelper {
     type Hint = String;
-    fn hint(&self, _: &str, _: usize, _: &rustyline::Context<'_>) -> Option<String> {
-        None
+    fn hint(&self, line: &str, pos: usize, _: &rustyline::Context<'_>) -> Option<String> {
+        // With a prediction on screen, inserting a letter skips `highlight_char`.
+        crate::transcript::prompt_edited(line, pos);
+        let hint = (PREDICTING.load(Ordering::Relaxed) && pos == line.len()).then(|| crate::predict::complete(line)).flatten();
+        crate::transcript::prompt_hinted(hint.as_deref().unwrap_or(""));
+        hint
     }
 }
+/// Whether the line being read is a prompt for the model, not a name or a Y/n.
+static PREDICTING: AtomicBool = AtomicBool::new(false);
+
+/// Tab and → take the predicted word, with the space after it. Without a
+/// prediction they do what they always do.
+struct AcceptWord;
+impl ConditionalEventHandler for AcceptWord {
+    fn handle(&self, _evt: &rustyline::Event, _n: rustyline::RepeatCount, _positive: bool, ctx: &rustyline::EventContext<'_>) -> Option<Cmd> {
+        let hint = ctx.hint_text().filter(|hint| !hint.is_empty() && ctx.pos() == ctx.line().len())?;
+        Some(Cmd::Insert(1, format!("{hint} ")))
+    }
+}
+
 impl Highlighter for MyHelper {
+    fn highlight_hint<'h>(&self, hint: &'h str) -> Cow<'h, str> {
+        Cow::Owned(format!("{DIM}{hint}{RESET}"))
+    }
+
     fn highlight_prompt<'b, 's: 'b, 'p: 'b>(
         &'s self,
         prompt: &'p str,
@@ -351,9 +372,12 @@ impl Highlighter for MyHelper {
     }
 
     /// Called on every edit and cursor move, before the editor draws it.
-    fn highlight_char(&self, line: &str, pos: usize, _kind: rustyline::highlight::CmdKind) -> bool {
+    fn highlight_char(&self, line: &str, pos: usize, kind: rustyline::highlight::CmdKind) -> bool {
         crate::transcript::prompt_edited(line, pos);
-        false
+        // Moving away from the end takes the prediction off the screen.
+        let leaving = matches!(kind, rustyline::highlight::CmdKind::MoveCursor) && pos < line.len();
+        if leaving { crate::transcript::prompt_hinted(""); }
+        leaving && PREDICTING.load(Ordering::Relaxed)
     }
 }
 impl Validator for MyHelper {}
@@ -419,7 +443,9 @@ fn read_line(editor: &mut Editor<MyHelper, rustyline::history::DefaultHistory>, 
     // Leave the rows below the prompt to the editor: prepainting a closing rule
     // there leaves fragments inside multiline input.
     crate::transcript::prompt_opened(prompt, frame.then_some(crate::blocks::Block::Rule { gap: true }));
+    PREDICTING.store(frame, Ordering::Relaxed);
     let read = editor.readline_with_initial(prompt, (initial, ""));
+    if let (true, Ok(line)) = (frame, &read) { crate::predict::learn(line); }
     crate::transcript::prompt_closed(format!("{prompt}{}\n", read.as_deref().unwrap_or("")));
     read
 }
@@ -2124,6 +2150,10 @@ pub async fn run(cli: Cli, config: Config) -> anyhow::Result<()> {
         editor.bind_sequence(key, EventHandler::Conditional(Box::new(ToggleThinking)));
     }
 
+    for key in [KeyEvent::from('\t'), KeyEvent(rustyline::KeyCode::Right, rustyline::Modifiers::NONE)] {
+        editor.bind_sequence(key, EventHandler::Conditional(Box::new(AcceptWord)));
+    }
+
     for key in [KeyEvent::ctrl('t'), KeyEvent::ctrl('T')] {
         editor.bind_sequence(key, EventHandler::Conditional(Box::new(ViewOutput)));
     }
@@ -2150,6 +2180,7 @@ pub async fn run(cli: Cli, config: Config) -> anyhow::Result<()> {
     // Commands chosen in /settings, run as if they had been typed.
     let mut queued = std::collections::VecDeque::<String>::new();
     loop {
+        crate::predict::enable(config.predictions);
         if crate::output_view::take_requested() { crate::output_view::show(); }
         for notice in crate::background::MANAGER.notices(&session.snapshot().metadata.id) {
             renderer.notice(&notice);

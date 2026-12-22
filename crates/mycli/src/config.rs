@@ -247,6 +247,9 @@ pub struct Config {
     /// Offer the to-do list tool, except on the simple tier.
     #[serde(default = "default_true")]
     pub todos: bool,
+    /// Predict the word being typed, from local data only.
+    #[serde(default = "default_true")]
+    pub predictions: bool,
     /// Active persona name from system-prompts.toml.
     #[serde(default = "default_persona")]
     pub persona: String,
@@ -368,6 +371,7 @@ impl Default for Config {
             thinking: None,
             web_search: true,
             todos: true,
+            predictions: true,
             persona: "code".into(),
             show_thinking: true,
             reasoning_effort: None,
@@ -975,6 +979,7 @@ fn merge(base: &mut Config, overlay: Config) {
     if !overlay.show_thinking { base.show_thinking = false; }
     if !overlay.web_search { base.web_search = false; }
     if !overlay.todos { base.todos = false; }
+    if !overlay.predictions { base.predictions = false; }
     if overlay.temperature.is_some() { base.temperature = overlay.temperature; }
     if overlay.top_p.is_some() { base.top_p = overlay.top_p; }
     if overlay.min_p.is_some() { base.min_p = overlay.min_p; }

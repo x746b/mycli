@@ -37,6 +37,8 @@ struct Prompt {
     line: String,
     /// Byte offset of the cursor in `line`.
     pos: usize,
+    /// Grey text after the line.
+    hint: String,
     /// The thread it reads on.
     thread: usize,
     /// Blank rows above the frame, which are not part of the transcript.
@@ -49,10 +51,11 @@ impl Prompt {
     fn text(&self, cols: usize) -> String {
         let before = format!("{}{}", crate::ui::strip_ansi(&self.prompt), &self.line[..self.pos]);
         let cursor = place(&before, (0, 0), cols);
-        let end = place(&self.line[self.pos..], cursor, cols);
-        let mut out = format!("{}{}", self.prompt, self.line);
+        let end = place(&format!("{}{}", &self.line[self.pos..], self.hint), cursor, cols);
+        let hint = if self.hint.is_empty() { String::new() } else { format!("{DIM}{}{RESET}", self.hint) };
+        let mut out = format!("{}{}{hint}", self.prompt, self.line);
         // A full last row: the terminal has not wrapped yet, the editor has.
-        if end.1 == 0 && end.0 > 0 && !self.line.ends_with('\n') { out.push('\n'); }
+        if end.1 == 0 && end.0 > 0 && (!self.line.ends_with('\n') || !self.hint.is_empty()) { out.push('\n'); }
         if end.0 > cursor.0 { out.push_str(&format!("\x1b[{}A", end.0 - cursor.0)); }
         out.push('\r');
         if cursor.1 > 0 { out.push_str(&format!("\x1b[{}C", cursor.1)); }
@@ -514,7 +517,7 @@ pub fn prompt_opened(prompt: &str, frame: Option<Block>) {
         write(&mut io::stdout(), &format!("{}{drawn}", "\n".repeat(pad)));
         t.push(block, drawn);
     }
-    t.prompt = Some(Prompt { prompt: prompt.into(), line: String::new(), pos: 0, thread, pad });
+    t.prompt = Some(Prompt { prompt: prompt.into(), line: String::new(), pos: 0, hint: String::new(), thread, pad });
 }
 
 /// The line or its cursor changed.
@@ -524,6 +527,11 @@ pub fn prompt_edited(line: &str, pos: usize) {
         prompt.line.push_str(line);
         prompt.pos = pos;
     }
+}
+
+/// The grey text after the line changed.
+pub fn prompt_hinted(hint: &str) {
+    if let Some(prompt) = TRANSCRIPT.lock().prompt.as_mut() { prompt.hint = hint.into(); }
 }
 
 /// The line editor is done and left `text` on screen.
@@ -627,12 +635,15 @@ mod tests {
 
     #[test]
     fn the_input_line_is_drawn_with_the_cursor_in_place() {
-        let prompt = |line: &str, pos| Prompt { prompt: "\x1b[36m›\x1b[0m ".into(), line: line.into(), pos, thread: 0, pad: 0 };
+        let prompt = |line: &str, pos| Prompt { prompt: "\x1b[36m›\x1b[0m ".into(), line: line.into(), pos, hint: String::new(), thread: 0, pad: 0 };
         assert!(prompt("abc", 3).text(10).ends_with("abc\r\x1b[5C"));
         assert!(prompt("abc", 0).text(10).ends_with("abc\r\x1b[2C"));
         // Two columns of prompt: the line fills row 0 and ends on row 1.
         assert!(prompt("abcdefghij", 1).text(10).ends_with("abcdefghij\x1b[1A\r\x1b[3C"));
         assert!(prompt("abcdefgh", 8).text(10).ends_with("abcdefgh\n\r"));
+        // The hint wraps, the cursor stays where typing continues.
+        let hinted = Prompt { hint: "ghijkl".into(), ..prompt("abcdef", 6) };
+        assert!(hinted.text(10).ends_with(&format!("abcdef{DIM}ghijkl{RESET}\x1b[1A\r\x1b[8C")));
     }
 
     #[test]

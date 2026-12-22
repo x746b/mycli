@@ -175,6 +175,7 @@ pub const GROUPS: &[Group] = &[
                 usage!("/set max_tokens <n>", "Tokens per answer"),
                 usage!("/set web_search on|off", "Offer the local server's web search"),
                 usage!("/set todos on|off", "Let the model show a to-do list (medium/full tiers)"),
+                usage!("/set predictions on|off", "Predict the word being typed (Tab accepts it)"),
                 usage!("/set network auto|on|off", "Network inside the sandbox"),
                 usage!("/set mcp:<server> on|off", "Load an MCP server (full tools only)"),
             ], notes: &[] },
@@ -196,7 +197,7 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("ctrl+t", "Browse full tool output (queued while a turn runs)"),
     ("ctrl+c", "Interrupt the current turn (twice to force exit)"),
     ("ctrl+d", "Exit"),
-    ("tab", "Complete commands and subcommands"),
+    ("tab", "Accept the predicted word, or complete a command"),
 ];
 
 pub fn find(name: &str) -> Option<&'static Command> {

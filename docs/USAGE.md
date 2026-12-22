@@ -524,7 +524,8 @@ request settings, so compare controls in a fresh conversation.
 | `Ctrl+T` | Browse full tool output; queues the viewer while a turn runs |
 | `Ctrl+C` | Interrupt the current turn (twice in quick succession to force exit) |
 | `Ctrl+D` | Exit |
-| `Tab` | Complete commands and subcommands |
+| `Tab` | Accept the predicted word, or complete a command |
+| `→` | At the end of the line: accept the predicted word |
 | `←` `→` / `Tab` | Move between options in an approval dialog |
 | `Enter` / `Esc` | Confirm / deny an approval dialog |
 
@@ -615,6 +616,17 @@ how long the model has been working and what you type for the next prompt.
 
 Some servers, oMLX 0.8 among them, send a tool call only when it is complete. A file
 then appears in one piece, and until then only the clock runs.
+
+### Word prediction
+
+While you type a prompt, the likely rest of the word appears in grey. Tab or → accepts
+it together with a space; typing on ignores it. Only what you typed or accepted is sent.
+
+Everything happens on your machine: a built-in model of common English is combined
+with the prompts in your history file, and nothing new is stored. A word that is not
+common English is offered once you have used it twice. Paths, commands and numbers are
+left alone. Switch it off in `/settings`, with `/set predictions off`, or with
+`predictions = false` in config.toml. It is also off when `NO_COLOR` is set.
 
 ### To-do list
 

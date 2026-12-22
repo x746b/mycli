@@ -18,6 +18,8 @@ One native Rust binary for Linux and macOS. Cloud models work too.
   saved to your config. [More](docs/USAGE.md#settings-menu)
 - **Live.** Code, tables and files appear while the model writes them, thinking folds to one
   line, and longer work comes with a to-do list. [More](docs/USAGE.md#live-output)
+- **Finishes your words.** Predictions while you type, learned on your machine from your own
+  prompts. [More](docs/USAGE.md#word-prediction)
 - **Clickable paths.** Files open in your editor at the right line, Markdown opens rendered.
   [More](docs/USAGE.md#clickable-file-links)
 - **Personas you can edit**, including `redteam` and `blueteam`, as plain TOML.
@@ -63,5 +65,8 @@ clickable paths in Konsole or iTerm2.
 Built on the [Cersei SDK](https://github.com/pacifio/cersei) by
 [Adib Mohsin](https://github.com/pacifio): agent loop, tools, providers, memory and MCP.
 MyCLI would not exist without it, and improvements made here were contributed back.
+
+Word prediction uses word counts from [Tatoeba](https://tatoeba.org) (CC BY 2.0 FR) and
+[OASST2](https://huggingface.co/datasets/OpenAssistant/oasst2) (Apache 2.0).
 
 MIT License

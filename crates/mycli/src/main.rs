@@ -15,6 +15,7 @@ mod links;
 mod markdown;
 mod output_view;
 mod partial;
+mod predict;
 mod prompts;
 mod reasoning_cache;
 mod reasoning_discovery;
