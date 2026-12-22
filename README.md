@@ -15,6 +15,7 @@ what the model can handle, plug in MCP servers, and benchmark the results.
   - Every tool call can need your approval
   - Commands and file tools run in a [sandbox](docs/USAGE.md#sandbox) limited to your project
   - Zero telemetry: MyCLI only talks to the servers and tools you configure
+  - [`/audit`](docs/USAGE.md#audit) shows what traffic left your lab, and which command sent it
 - **Tool tiers** (`simple` / `medium` / `full`) match tool complexity to the model.
 - **Hot switching** between local models, local profiles and cloud providers keeps the conversation.
 - **Forgiving tools** fix common slips (wrong tool-name case, aliased arguments, flattened indentation in edits).
