@@ -15,7 +15,8 @@ Clean look, in contrast to omp: one accent colour, grey for everything
 secondary, green and red only for results and diffs. Syntax colours only in code.
 No emoji, no filled backgrounds, no nested boxes.
 
-Not in 3.0.0: typing predictions and prompt suggestions (see 3.1.0 below), full-screen mode, mouse in the conversation, themes, a new line editor.
+Not in 3.0.0: typing predictions and prompt suggestions
+(see 3.1.0 below), full-screen mode, mouse in the conversation, themes, a new line editor.
 
 ## How it looks
 
@@ -113,7 +114,8 @@ Each step is a commit that works and passes all tests.
    With oMLX, which sends calls in one piece: a "working · 12s" clock.
 4. **Thinking** folds; empty thinking blocks are not shown.
 5. **To-do list.** `TodoWrite` exists in `cersei-tools` but no tool tier offers it.
-   Add it to medium and full, and compare benchmark results before and after:
+   Add it to medium and full, never to simple, with a switch in `/settings`
+   (`todos`, on by default). Compare benchmark results before and after:
    one more tool can distract a small model.
 6. **Modern style** and the setting. Readable summaries for background tools
    instead of raw JSON.
@@ -145,9 +147,9 @@ Both show grey text after the cursor. Tab or → accepts it, typing on ignores i
 - **Word prediction** while typing. Local and without a model: omp ranks words by
   the user's own earlier prompts plus an English word-pair list, in microseconds.
   mycli would build this from its existing prompt history at start and store
-  nothing new. omp's list alone adds 2.6 MB to the binary and its model takes
-  about 50 MB of memory, so mycli needs a smaller list, and one whose licence is
-  clear.
+  nothing new. A list like omp's adds 2.6 MB to the binary, which the
+  user accepts for the comfort. Watch the memory (omp's model takes about 50 MB)
+  and use word data with a clear licence.
 - **Next prompt suggestion** when a turn ends. This is an extra request to the
   current model, which writes the user's likely next message. On by default for
   local models. Off for cloud providers, where every suggestion costs money. It
