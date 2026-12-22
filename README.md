@@ -1,80 +1,65 @@
 # MyCLI
 
-A lightweight Rust coding agent for the terminal, and a test bench for local and
-cloud LLMs. Switch models and providers mid-conversation, match the toolset to
-what the model can handle, plug in MCP servers, and benchmark the results.
+A coding agent for your terminal, built for local models and made for a security lab.
+One native Rust binary for Linux and macOS. Cloud models work too.
 
-![MyCLI showing /help](docs/images/mycli-help.png)
+<img src="docs/images/mycli.png" width="640" alt="MyCLI showing /help, all commands by topic">
 
-**Native binary · 3 tool tiers · hot-swappable models & providers · MCP · editable personas · cybersecurity benchmarks**
+## What makes it different
 
-## Why
+- **Sandboxed by default.** Commands and file tools reach your project, not your SSH keys,
+  tokens or the rest of your home. Leaving the sandbox takes your approval, every time.
+  [More](docs/USAGE.md#sandbox)
+- **See what leaves your lab.** `/audit` records outgoing traffic and names the command that
+  sent it. MyCLI itself has no telemetry. [More](docs/USAGE.md#audit)
+- **Made for local models.** Three tool sets to match small and large models, tools that
+  forgive common mistakes, and reasoning levels read from each model's own template.
+- **Everything in one menu.** `/settings` works with mouse or keyboard, for this session or
+  saved to your config. [More](docs/USAGE.md#settings-menu)
+- **Clickable paths.** Files open in your editor at the right line, Markdown opens rendered.
+  [More](docs/USAGE.md#clickable-file-links)
+- **Personas you can edit**, including `redteam` and `blueteam`, as plain TOML.
+- **Benchmarks** for capability, refusals and behaviour. [More](bench/README.md)
 
-- **You stay in control.**
-  - System prompts and personas are plain TOML you edit and reload live
-  - Every tool call can need your approval
-  - Commands and file tools run in a [sandbox](docs/USAGE.md#sandbox) limited to your project
-  - Zero telemetry: MyCLI only talks to the servers and tools you configure
-  - [`/audit`](docs/USAGE.md#audit) shows what traffic left your lab, and which command sent it
-- **Tool tiers** (`simple` / `medium` / `full`) match tool complexity to the model.
-- **Hot switching** between local models, local profiles and cloud providers keeps the conversation.
-- **Forgiving tools** fix common slips (wrong tool-name case, aliased arguments, flattened indentation in edits).
-- **Reasoning control** reads each local model's chat template to offer the levels it really supports.
-- **Benchmarks** run focused capability and refusal tests and grade them with a cloud model.
+## Get started
 
-## Install
+1. Download a binary from [Releases](https://github.com/x746b/mycli/releases), or build it
+   with `cargo build --release` (Rust 1.85+, OpenSSL headers). On Linux, also install the
+   sandbox: `sudo apt install bubblewrap`.
+2. Point it at an OpenAI-compatible server such as [oMLX](https://omlx.ai/) in
+   `~/.config/mycli/config.toml`:
 
-Download a prebuilt binary for Linux or macOS (arm64, x86_64) from
-[Releases](https://github.com/x746b/mycli/releases), or build from source
-(Rust 1.85+, OpenSSL dev libraries):
+   ```toml
+   base_url = "http://127.0.0.1:8000/v1"
+   api_key = "your-key"
 
-```bash
-git clone https://github.com/x746b/mycli && cd mycli
-cargo build --release        # binary: target/release/mycli
-```
+   [cloud.deepseek]        # optional
+   api_key = "sk-..."
+   ```
+3. Start it in a project:
 
-## Quick start
+   ```bash
+   mycli                          # first local model
+   mycli --cloud deepseek         # a cloud model
+   mycli "find the bug in main.rs"
+   ```
 
-Point MyCLI at an OpenAI-compatible server, such as [oMLX](https://omlx.ai/),
-in `~/.config/mycli/config.toml`:
+`/settings` changes things, `/help` lists every command. Run `mycli --setup-links` once for
+clickable paths in Konsole or iTerm2.
 
-```toml
-api_key = "your-omlx-key"            # base_url defaults to http://127.0.0.1:8000/v1
-
-[cloud.deepseek]                     # optional: cloud providers
-api_key = "sk-..."
-```
-
-```bash
-mycli                                   # REPL with the first local model
-mycli -m Qwen3.8-27B -t simple          # pick a model and a small toolset
-mycli --cloud deepseek                  # start on a cloud provider
-mycli -y "find the bug in ./test.rs"    # single-shot, auto-approve tools
-```
-
-In the REPL, `/settings` opens all settings in a clickable menu. `/help` lists
-every command and `/help <command>` shows its options. Tab completes commands and subcommands.
+![The settings menu with the persona list open](docs/images/menu.png)
 
 ## Documentation
 
-| | |
-|---|---|
-| [Usage](docs/USAGE.md) | Configuration, CLI flags, REPL commands, reasoning, tool tiers, features, MCP, benchmarking |
-| [config.example.toml](config.example.toml) | Every config option with comments |
-| [Sessions](docs/sessions.md) · [Context](docs/context-management.md) | Saved sessions, global memory, compaction |
-| [Skills](docs/skills.md) · [Background commands](docs/background-tasks.md) | Skill catalog, long-running commands |
-| [Benchmarks](bench/README.md) | Capability, refusal and grading workflows |
-| [Release notes](docs/releases/) | What changed in each version |
+[Usage](docs/USAGE.md) · [All config options](config.example.toml) · [Sessions](docs/sessions.md) ·
+[Context](docs/context-management.md) · [Skills](docs/skills.md) ·
+[Background commands](docs/background-tasks.md) · [Benchmarks](bench/README.md) ·
+[Release notes](docs/releases/)
 
-## Acknowledgments
+## Thanks
 
-MyCLI is built on the **[Cersei SDK](https://github.com/pacifio/cersei)** by
-[Adib Mohsin](https://github.com/pacifio): the agent loop, tool execution,
-provider abstraction, memory system and MCP client. Without it MyCLI would not
-exist. Thank you. Improvements made during MyCLI development were contributed
-back (tool-call streaming, message round-trips, thinking mode, Edit matching,
-MCP notifications).
+Built on the [Cersei SDK](https://github.com/pacifio/cersei) by
+[Adib Mohsin](https://github.com/pacifio): agent loop, tools, providers, memory and MCP.
+MyCLI would not exist without it, and improvements made here were contributed back.
 
-## License
-
-MIT
+MIT License
