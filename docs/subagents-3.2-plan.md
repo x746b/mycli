@@ -1,6 +1,7 @@
 # MyCLI 3.2.0: subagents
 
-Status: decided with the user 2026-12-22. Steps 1 to 4 are done. Replaces
+Status: decided with the user 2026-12-22. Steps 1 to 4 are done and in
+3.2.0. The user tested it and is happy; step 5 is left for a later version. Replaces
 `multi-agent-support-plan.md` for now: no teams, messages or crews.
 
 ## What it is
@@ -96,6 +97,7 @@ test run, or write a lot. Dense models are expected to gain less; not measured.
 - **Prompts without persona.** A redteam job may be refused by a helper that lacks
   the persona. Test it; if so, add one line about the authorized context.
   Now with the field of work: one of two tries still declined, and the main agent
-  did the job itself. Open: a better line, or the persona's own text for helpers.
+  did the job itself. Left as it is for 3.2.0. Later: a better line, or the persona's
+  own text for helpers.
 - **Server load.** Several contexts at once need memory in oMLX. The prompt cache
   of the main conversation may be dropped meanwhile, which slows its next answer.
