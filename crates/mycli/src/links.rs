@@ -271,8 +271,11 @@ fn copy_escape(chars: &mut std::str::Chars, out: &mut String) {
 // ─── Opening ────────────────────────────────────────────────────────────────
 
 /// `mycli --open`: runs without a terminal, so failures also go to the desktop.
+///
+/// An empty `text` means herdr runs this for a clicked link.
 pub fn open(text: &str, config: &OpenConfig) -> Result<()> {
-    let result = Target::parse(text).and_then(|target| open_target(&target, config));
+    let clicked = std::env::var("HERDR_PLUGIN_CLICKED_URL").unwrap_or_default();
+    let result = Target::parse(if text.is_empty() { &clicked } else { text }).and_then(|target| open_target(&target, config));
     if let Err(error) = &result { notify(&format!("{error:#}")); }
     result
 }
@@ -349,6 +352,7 @@ fn notify(message: &str) {
 }
 
 fn open_tab(target: &Target) -> Result<()> {
+    if std::env::var("HERDR_PLUGIN_ID").as_deref() == Ok(HERDR_PLUGIN) { return herdr_tab(target); }
     let exe = std::env::current_exe()?;
     if cfg!(target_os = "macos") {
         let line = format!("{} --open-here {}", shell_quote(&exe.to_string_lossy()), shell_quote(&target.url()));
@@ -370,6 +374,74 @@ fn open_tab(target: &Target) -> Result<()> {
 
 fn shell_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+// ─── herdr ──────────────────────────────────────────────────────────────────
+
+// herdr takes the clicks itself, opens only web links, and offers all others to
+// its plugins. Ours has one action, `mycli --open`, and one kind of tab,
+// `mycli --open-here`, which herdr closes when the command ends.
+
+const HERDR_PLUGIN: &str = "mycli.links";
+/// Hands the link to the command in the new tab.
+const HERDR_LINK: &str = "MYCLI_OPEN_LINK";
+
+fn herdr() -> OsString { std::env::var_os("HERDR_BIN_PATH").filter(|path| Path::new(path).is_file()).unwrap_or_else(|| "herdr".into()) }
+
+fn herdr_tab(target: &Target) -> Result<()> {
+    let dir = if target.path.is_dir() { &target.path } else { target.path.parent().unwrap_or(&target.path) };
+    let output = command(&[herdr(), "plugin".into(), "pane".into(), "open".into(), "--plugin".into(), HERDR_PLUGIN.into(),
+        "--entrypoint".into(), "open".into(), "--focus".into(), "--cwd".into(), dir.into(),
+        "--env".into(), format!("{HERDR_LINK}={}", target.url()).into()])?
+        .stdin(Stdio::null()).output().context("starting herdr")?;
+    ensure!(output.status.success(), "herdr did not open a tab: {}", String::from_utf8_lossy(&output.stderr).trim());
+    // `--focus` does not reach the window the user looks at (herdr 0.9.5).
+    let reply: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap_or_default();
+    if let Some(tab) = reply.pointer("/result/plugin_pane/pane/tab_id").and_then(serde_json::Value::as_str) {
+        let _ = command(&[herdr(), "tab".into(), "focus".into(), tab.into()])?.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    }
+    Ok(())
+}
+
+fn herdr_manifest(exe: &str) -> String {
+    let exe = toml::Value::String(exe.into());
+    format!(r#"id = "{HERDR_PLUGIN}"
+name = "MyCLI Links"
+version = "{}"
+min_herdr_version = "0.9.0"
+description = "Open files and directories clicked in mycli"
+platforms = ["linux", "macos"]
+
+[[actions]]
+id = "open"
+title = "Open a mycli link"
+command = [{exe}, "--open"]
+
+[[link_handlers]]
+id = "mycli"
+title = "Open in mycli"
+pattern = "^mycli://open/"
+action = "open"
+
+[[panes]]
+id = "open"
+title = "mycli"
+placement = "tab"
+command = [{exe}, "--open-here"]
+"#, env!("CARGO_PKG_VERSION"))
+}
+
+/// Without herdr there is nothing to do.
+fn setup_herdr(exe: &Path) -> Result<()> {
+    let Ok(mut link) = command(&[herdr(), "plugin".into(), "link".into()]) else { return Ok(()) };
+    let exe = exe.to_str().context("mycli's own path is not valid UTF-8")?;
+    let dir = dirs::data_dir().context("no home directory")?.join("mycli/herdr-plugin");
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(dir.join("herdr-plugin.toml"), herdr_manifest(exe))?;
+    let output = link.arg(&dir).stdin(Stdio::null()).output().context("running herdr")?;
+    ensure!(output.status.success(), "herdr did not accept the plugin in {}: {}", dir.display(), String::from_utf8_lossy(&output.stderr).trim());
+    println!("Linked the herdr plugin {HERDR_PLUGIN}. In herdr, Ctrl+click a path to open it, also on macOS.\nRemove it with: herdr plugin unlink {HERDR_PLUGIN}");
+    Ok(())
 }
 
 // ─── Konsole tabs ───────────────────────────────────────────────────────────
@@ -438,10 +510,13 @@ fn konsole_tab(target: &Target) -> Option<()> {
 }
 
 /// `mycli --open-here`: runs inside the new tab. An empty `text` means the
-/// target was left in the pending file by [`konsole_tab`].
+/// target is in the environment, from [`herdr_tab`], or was left in the pending
+/// file by [`konsole_tab`].
 pub fn open_here(text: &str, config: &OpenConfig) -> Result<()> {
     let result = (|| {
-        let target = if text.is_empty() {
+        let target = if let (true, Ok(url)) = (text.is_empty(), std::env::var(HERDR_LINK)) {
+            Target::parse(&url)?
+        } else if text.is_empty() {
             let pending = pending_file().context("no runtime directory")?;
             let url = std::fs::read_to_string(&pending).context("no link is waiting to be opened")?;
             let _ = std::fs::remove_file(&pending);
@@ -485,6 +560,8 @@ pub fn setup() -> Result<()> {
     let handler = handler_path().context("no home directory")?;
     std::fs::create_dir_all(handler.parent().context("no handler directory")?)?;
     if cfg!(target_os = "macos") { setup_macos(&exe, &handler)?; } else { setup_linux(&exe, &handler)?; }
+    // The other terminals work without it.
+    if let Err(error) = setup_herdr(&exe) { println!("herdr: {error:#}"); }
     if std::env::var_os("TMUX").is_some() {
         println!("tmux drops links unless ~/.tmux.conf has: set -as terminal-features ',xterm*:hyperlinks'");
     }
@@ -649,6 +726,15 @@ mod tests {
         let target = Target { path: "/tmp/a b;c".into(), line: Some(7), col: None, konsole: None };
         let argv = ["subl", "{target}", "{path}", "{line}"].map(String::from);
         assert_eq!(arguments(&argv, &target), ["subl", "/tmp/a b;c:7", "/tmp/a b;c", "7"]);
+    }
+
+    #[test]
+    fn the_herdr_manifest_holds_any_path() {
+        let exe = "/home/o'neil/my \"cli\"\\x";
+        let manifest: toml::Value = toml::from_str(&herdr_manifest(exe)).unwrap();
+        assert_eq!(manifest["actions"][0]["command"][0].as_str(), Some(exe));
+        assert_eq!(manifest["panes"][0]["command"][0].as_str(), Some(exe));
+        assert_eq!(manifest["link_handlers"][0]["action"], manifest["actions"][0]["id"]);
     }
 
     #[test]

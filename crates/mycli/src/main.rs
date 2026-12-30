@@ -122,12 +122,12 @@ pub struct Cli {
     #[arg(long, value_name = "MODEL", num_args = 0..=1, default_missing_value = "")]
     pub discover_reasoning: Option<String>,
 
-    /// Register clickable file links for this user (Konsole or iTerm2) and exit
+    /// Register clickable file links for this user (Konsole, iTerm2, herdr) and exit
     #[arg(long)]
     pub setup_links: bool,
 
     /// Open a file, directory or mycli:// link with the programs from [open], and exit
-    #[arg(long, value_name = "TARGET")]
+    #[arg(long, value_name = "TARGET", num_args = 0..=1, default_missing_value = "")]
     pub open: Option<String>,
 
     /// Read a markdown file, rendered, and exit

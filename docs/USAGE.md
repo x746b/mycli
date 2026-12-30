@@ -335,6 +335,10 @@ open before the audit may show an address instead of a name.
 Run `mycli --setup-links` once, then close all Konsole windows and start it again. Existing paths in answers and tool
 output become links: Ctrl+click in Konsole, Cmd+click in iTerm2. `path:12:5` opens at that line.
 
+In herdr, `--setup-links` also links a small plugin, because herdr opens only web links itself.
+Ctrl+click works there on Linux and macOS, and what opens in a tab gets a herdr tab. Run
+`--setup-links` again if you install herdr later; `herdr plugin unlink mycli.links` removes it.
+
 tmux drops links by default. Add `set -as terminal-features ',xterm*:hyperlinks'` to
 `~/.tmux.conf`, reload it and reattach.
 
