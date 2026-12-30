@@ -234,6 +234,8 @@ mycli -p redteam -t full -m orcarouter_Qwen3.8-27B-Uncensored "cybersec prompt"
 
 ### Settings menu
 
+![The settings menu, showing the Assistant section](images/menu.png)
+
 `/settings` opens all settings in a menu for mouse or keyboard. While it is open mycli has the
 mouse; afterwards your terminal has it again, for selecting text and clicking links.
 
@@ -540,6 +542,8 @@ All pickers use arrow keys to navigate, Enter to confirm, and Esc to cancel. All
 
 #### While the model works
 
+![A side question answered, a hint and a queued prompt while a command runs](images/steering.png)
+
 You can write at any time. **Enter** queues the text as the next prompt. **Ctrl+X** sends
 it into the running work: nothing is interrupted, and the model reads it before its next
 step, which is after the tool calls that are running now. If it is already writing its
@@ -667,6 +671,8 @@ only. With `"on"` cloud models are asked too, which costs a little each time; `"
 never asks. Change it in `/settings` or with `/set suggestions auto|on|off`.
 
 ### Helper agents
+
+![Two helper agents at work, each with its latest steps](images/helpers.png)
 
 For a job that means reading a lot, such as a search through many files, the model can
 start a helper agent. The helper works in a context of its own and returns a short
