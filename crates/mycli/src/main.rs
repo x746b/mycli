@@ -24,6 +24,7 @@ mod render;
 mod replay;
 mod repl;
 mod settings;
+mod steer;
 mod suggest;
 mod status;
 mod skills;

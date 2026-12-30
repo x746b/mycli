@@ -15,6 +15,7 @@ use cersei_provider::OpenAi;
 use cersei_tools::permissions::{PermissionDecision, PermissionPolicy, PermissionRequest};
 use cersei_tools::PermissionLevel;
 use parking_lot::Mutex;
+use futures::StreamExt;
 use rustyline::completion::{Completer, Pair};
 use rustyline::error::ReadlineError;
 use rustyline::highlight::Highlighter;
@@ -59,9 +60,6 @@ fn arm_turn_cancel() -> CancellationToken {
 fn turn_cancelled() -> bool {
     TURN_CANCEL.lock().as_ref().is_some_and(|token| token.is_cancelled())
 }
-
-/// How long after an answer a key press still belongs to it.
-const SETTLE: std::time::Duration = std::time::Duration::from_millis(400);
 
 /// Trip the current turn's token, if a turn is running.
 fn cancel_current_turn() {
@@ -160,6 +158,9 @@ impl Questions {
 
         // A helper's calls are not announced to the renderer one by one.
         if request.helper.is_none() { self.await_renderer(); }
+        // Better not under the fingers of someone who is typing a message.
+        while keys::typing() && !turn_cancelled() { std::thread::sleep(std::time::Duration::from_millis(20)); }
+        if turn_cancelled() { return PermissionDecision::Deny("Cancelled".into()); }
         PERMISSION_ACTIVE.store(true, Ordering::SeqCst);
         let decision = permission_prompt(request, !escape);
         PERMISSION_ACTIVE.store(false, Ordering::SeqCst);
@@ -223,38 +224,61 @@ fn permission_prompt(req: &PermissionRequest, offer_session: bool) -> char {
     keys::enter();
     // When questions follow each other closely, a second key press meant for the
     // last one must not answer this one.
-    static ANSWERED: Mutex<Option<Instant>> = Mutex::new(None);
-    if let Some(since) = ANSWERED.lock().map(|at| at.elapsed()).filter(|since| *since < SETTLE) {
-        std::thread::sleep(SETTLE - since);
+    // Read them as they come, to tell them from keys pressed later.
+    while keys::since_answer().is_some_and(|since| since < keys::SETTLE) {
+        keys::stash_pending();
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
     // Only keys pressed from here on may answer.
     keys::stash_pending();
 
-    let choice = |selected| crate::blocks::Block::Choice { labels: options.iter().map(|(_, label)| *label).collect(), selected };
+    let choice = |selected, typing| crate::blocks::Block::Choice { labels: options.iter().map(|(_, label)| *label).collect(), selected, typing };
     let working = crate::transcript::working();
     let mut stderr = io::stderr();
     // Single-shot mode on a terminal has no live part; the line is rewritten.
-    let mut show = |selected, again| {
-        if working { return crate::transcript::dialog(inside.then(about), Some(choice(selected))); }
+    let mut show = |selected, typing, again| {
+        if working { return crate::transcript::dialog(inside.then(about), Some(choice(selected, typing))); }
         if again { let _ = execute!(stderr, cursor::MoveUp(1), terminal::Clear(terminal::ClearType::CurrentLine)); }
-        let _ = write!(stderr, "{}\r\n", choice(selected).draw());
+        let _ = write!(stderr, "{}\r\n", choice(selected, typing).draw());
         let _ = stderr.flush();
     };
-    show(sel, false);
+    // An unfinished message keeps the keyboard until it is sent, or until an
+    // arrow key says that the question is meant. Otherwise the next letter of
+    // "yes, but ...", or the Enter after it, would approve.
+    let mut typing = working && keys::drafting();
+    show(sel, typing, false);
 
     let result = loop {
         // The turn may end while the question is open.
         if turn_cancelled() { break 'n'; }
         if !event::poll(RESIZE_CHECK).unwrap_or(true) { continue; }
-        if let Ok(Event::Key(KeyEvent { code, .. })) = event::read() {
+        let read = event::read();
+        if let Ok(Event::Paste(text)) = &read {
+            keys::paste(text);
+            if working && keys::drafting() { typing = true; show(sel, typing, true); }
+            continue;
+        }
+        if let Ok(Event::Key(KeyEvent { code, modifiers, .. })) = read {
+            if typing && !matches!(code, KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::BackTab | KeyCode::Esc) {
+                keys::type_ahead(code, modifiers);
+                if keys::typed().is_empty() {
+                    // Sent or cleared; a key pressed right after it is no answer.
+                    std::thread::sleep(keys::SETTLE);
+                    keys::stash_pending();
+                    typing = keys::drafting();
+                    show(sel, typing, true);
+                }
+                continue;
+            }
+            typing = false;
             match code {
                 KeyCode::Left | KeyCode::BackTab => {
                     sel = if sel > 0 { sel - 1 } else { options.len() - 1 };
-                    show(sel, true);
+                    show(sel, typing, true);
                 }
                 KeyCode::Right | KeyCode::Tab => {
                     sel = if sel < options.len() - 1 { sel + 1 } else { 0 };
-                    show(sel, true);
+                    show(sel, typing, true);
                 }
                 KeyCode::Enter => break options[sel].0,
                 KeyCode::Char('y') | KeyCode::Char('Y') => break 'y',
@@ -266,7 +290,7 @@ fn permission_prompt(req: &PermissionRequest, offer_session: bool) -> char {
         }
     };
 
-    *ANSWERED.lock() = Some(Instant::now());
+    keys::answered(result);
     keys::exit();
     keys::unpark();
 
@@ -321,6 +345,7 @@ impl MyHelper {
                 "/audit",
                 "/mcp",
                 "/usage",
+                "/btw",
                 "/persona",
                 "/prompts",
                 "/skill",
@@ -1161,13 +1186,59 @@ impl cersei_hooks::Hook for CostGuardHook {
 
 // ─── Event loop ─────────────────────────────────────────────────────────────
 
+/// Tokens for the answer to `/btw`, reasoning included where it cannot be off.
+const ASIDE_TOKENS: u32 = 4096;
+
+type Asides = futures::stream::FuturesUnordered<futures::future::BoxFuture<'static, (usize, String, Result<String, String>)>>;
+
+/// Ask `/btw` questions beside the conversation.
+fn ask_aside(agent: &Agent, renderer: &mut Renderer, asides: &Asides, id: usize, question: String, reasoning: &Reasoning) {
+    renderer.aside(id, question.clone(), None);
+    let answer = agent.side_question(&question, ASIDE_TOKENS.min(agent.context_window() as u32 / 4), reasoning.clone());
+    asides.push(Box::pin(async move {
+        let answer = match answer.await {
+            Ok(text) if text.trim().is_empty() => Err("The model gave no answer.".into()),
+            Ok(text) => Ok(crate::output_view::safe_text(&text)),
+            Err(error) => Err(error.to_string()),
+        };
+        (id, question, answer)
+    }));
+}
+
+/// Effort and thinking switch of a side request.
+type Reasoning = (Option<String>, Option<bool>);
+
+/// As little reasoning as the model allows: a side request should be quick.
+fn quick_reasoning(config: &Config, model: &str) -> Reasoning {
+    let via_effort = config.thinking_via_effort(model);
+    (via_effort.then(|| "off".into()), (!via_effort && is_local_provider(config)).then_some(false))
+}
+
+/// `/btw` while nothing else runs.
+async fn answer_aside(agent: &Agent, question: String, renderer: &mut Renderer, cancel: &CancellationToken, quick: &Reasoning) {
+    let _live = crate::transcript::work();
+    let _keys = keys::KeyWatcher::start(cancel.clone());
+    let mut asides = Asides::new();
+    ask_aside(agent, renderer, &asides, 0, question, quick);
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => renderer.stopped(),
+        Some((id, question, answer)) = asides.next() => renderer.aside(id, question, Some(answer)),
+    }
+}
+
+/// Run one turn. True when the model finished it, false after an interruption
+/// or an error, which has been shown.
 async fn run_prompt(
     agent: &Agent,
     prompt: &str,
     renderer: &mut Renderer,
-    _is_first: bool,
+    quick: &Reasoning,
     cancel: &CancellationToken,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
+    let (questions, mut asked) = tokio::sync::mpsc::unbounded_channel();
+    // Dropped after the keyboard is released, so no key is lost in between.
+    let _open = crate::steer::open(agent.inbox(), questions);
     // Watch the keyboard for the duration of the turn so Esc can cancel it.
     // Dropped on every exit path, restoring the terminal.
     let _live = crate::transcript::work();
@@ -1183,9 +1254,28 @@ async fn run_prompt(
     status::begin_prompt();
     let mut request_at: Option<Instant> = None;
     let mut first_token_at: Option<Instant> = None;
+    let mut asides = Asides::new();
+    let mut aside_id = 0;
+    let mut finished = false;
 
-    while let Some(event) = stream.next().await {
+    loop {
+        let event = tokio::select! {
+            biased;
+            _ = cancel.cancelled(), if finished => { renderer.stopped(); break; }
+            Some(question) = asked.recv() => {
+                aside_id += 1;
+                ask_aside(agent, renderer, &asides, aside_id, question, quick);
+                continue;
+            }
+            Some((id, question, answer)) = asides.next() => {
+                renderer.aside(id, question, Some(answer));
+                if finished && asides.is_empty() { break; }
+                continue;
+            }
+            event = stream.next(), if !finished => match event { Some(event) => event, None => break },
+        };
         match event {
+            AgentEvent::Steered(text) => renderer.steered(&text),
             AgentEvent::ModelRequestStart { .. } => {
                 request_at = Some(Instant::now());
                 first_token_at = None;
@@ -1250,15 +1340,19 @@ async fn run_prompt(
             }
             AgentEvent::Complete(_) => {
                 renderer.complete();
-                break;
+                finished = true;
+                // Questions that are still open get their answer.
+                if asides.is_empty() { break; }
             }
             _ => {}
         }
     }
+    asked.close();
+    while let Ok(question) = asked.try_recv() { crate::steer::keep_question(&question); }
     // A question that was open when the turn was cancelled gives the keyboard back.
     while PERMISSION_ACTIVE.load(Ordering::SeqCst) { tokio::time::sleep(std::time::Duration::from_millis(5)).await; }
 
-    Ok(())
+    Ok(finished)
 }
 
 // ─── Slash commands ─────────────────────────────────────────────────────────
@@ -2199,18 +2293,17 @@ pub async fn run(cli: Cli, config: Config) -> anyhow::Result<()> {
         let steerable = std::env::var_os("MYCLI_BENCH_STEERABLE").as_deref()
             == Some(std::ffi::OsStr::new("1"));
         let mut next_prompt = prompt.to_string();
-        let mut is_first = true;
+        let quick = quick_reasoning(&config, &current_model);
         loop {
             running.store(true, Ordering::Relaxed);
             let turn_cancel = arm_turn_cancel();
             agent.set_cancel_token(turn_cancel.clone());
-            let result = run_prompt(&agent, &next_prompt, &mut renderer, is_first, &turn_cancel).await;
+            let result = run_prompt(&agent, &next_prompt, &mut renderer, &quick, &turn_cancel).await;
             running.store(false, Ordering::Relaxed);
             session.sync(&agent, &config, &current_model)?;
             if !steerable || result.is_err() || !turn_cancel.is_cancelled() {
-                return result;
+                return result.map(|_| ());
             }
-            is_first = false;
             // KeyWatcher has stopped and restored canonical input by this point.
             // Clear any typing captured before Esc so it cannot become a later
             // instruction without the operator deliberately submitting it.
@@ -2286,6 +2379,8 @@ pub async fn run(cli: Cli, config: Config) -> anyhow::Result<()> {
 
     // Commands chosen in /settings, run as if they had been typed.
     let mut queued = std::collections::VecDeque::<String>::new();
+    // Prompts the user sent while the model worked.
+    let mut waiting = std::collections::VecDeque::<String>::new();
     loop {
         crate::predict::enable(config.predictions);
         if crate::output_view::take_requested() { crate::output_view::show(); }
@@ -2296,14 +2391,22 @@ pub async fn run(cli: Cli, config: Config) -> anyhow::Result<()> {
             renderer.notice(&notice);
         }
         if let Some(report) = crate::audit::take_finished() { eprint!("{report}"); }
+        // Queued while something other than a turn ran, such as /compact.
+        waiting.extend(crate::steer::take());
         let command = queued.pop_front();
+        let sent = if command.is_none() { waiting.pop_front() } else { None };
         // Anything typed while the model was working was consumed by the key
         // watcher; put it back so type-ahead survives.
-        let pending = if command.is_none() { keys::take_typeahead() } else { String::new() };
-        let from_menu = command.is_some();
+        let pending = if command.is_none() && sent.is_none() { keys::take_typeahead() } else { String::new() };
+        let from_menu = command.is_some() || sent.is_some();
         let read = if let Some(command) = command {
             eprintln!("  {DIM}{command}{RESET}");
             Ok(command)
+        } else if let Some(prompt) = sent {
+            crate::replay::prompt(&prompt);
+            let _ = editor.add_history_entry(prompt.as_str());
+            crate::predict::learn(&prompt);
+            Ok(prompt)
         } else {
             read_line(&mut editor, &prompt_line(), &pending, true)
         };
@@ -2359,6 +2462,17 @@ pub async fn run(cli: Cli, config: Config) -> anyhow::Result<()> {
                 Ok(expanded) => { renderer.notice(&format!("skill → {name}")); input = expanded; }
                 Err(error) => { renderer.error(&format!("{error:#}")); continue; }
             }
+        }
+
+        if let Some(question) = crate::steer::side_question(&input) {
+            if question.is_empty() { renderer.notice("Usage: /btw <question>"); continue; }
+            let cancel = arm_turn_cancel();
+            running.store(true, Ordering::Relaxed);
+            answer_aside(&agent, question.into(), &mut renderer, &cancel, &quick_reasoning(&config, &current_model)).await;
+            running.store(false, Ordering::Relaxed);
+            if cancel.is_cancelled() { keys::restore(waiting.drain(..).chain(crate::steer::take()).collect()); }
+            session.sync(&agent, &config, &current_model)?;
+            continue;
         }
 
         // Slash commands
@@ -2608,10 +2722,12 @@ pub async fn run(cli: Cli, config: Config) -> anyhow::Result<()> {
                     running.store(true, Ordering::Relaxed);
                     renderer.notice("Compacting older context… Esc or Ctrl+C cancels; original history is retained on failure.");
                     let result = {
+                        let _live = crate::transcript::work();
                         let _keys = keys::KeyWatcher::start(token);
                         agent.compact((!focus.is_empty()).then_some(focus.as_str())).await
                     };
                     running.store(false, Ordering::Relaxed);
+                    if turn_cancelled() || result.is_err() { keys::restore(waiting.drain(..).chain(crate::steer::take()).collect()); }
                     status::update_usage(&agent.usage());
                     status::after_compaction(agent.context_estimate());
                     match result {
@@ -2720,8 +2836,10 @@ pub async fn run(cli: Cli, config: Config) -> anyhow::Result<()> {
         agent.set_cancel_token(turn_cancel.clone());
         running.store(true, Ordering::Relaxed);
         render::note_turn();
-        match run_prompt(&agent, &input, &mut renderer, is_first, &turn_cancel).await {
-            Ok(_) => {
+        let mut finished = false;
+        match run_prompt(&agent, &input, &mut renderer, &quick_reasoning(&config, &current_model), &turn_cancel).await {
+            Ok(done) => {
+                finished = done && !turn_cancel.is_cancelled();
                 is_first = false;
                 let u = agent.usage();
                 status::set_context(&current_model, &config.provider, &config.persona, &config.working_dir, agent.context_window());
@@ -2731,10 +2849,11 @@ pub async fn run(cli: Cli, config: Config) -> anyhow::Result<()> {
         }
         running.store(false, Ordering::Relaxed);
         session.sync(&agent, &config, &current_model)?;
-        if config.suggests() && crate::transcript::interactive() && !turn_cancel.is_cancelled() && render::answered() {
-            // Thinking about it would take longer than typing.
-            let via_effort = config.thinking_via_effort(&current_model);
-            crate::suggest::ask(&agent, (via_effort.then(|| "off".into()), (!via_effort && is_local_provider(&config)).then_some(false)));
+        waiting.extend(crate::steer::take());
+        // After an interruption or an error the user decides what is still wanted.
+        if !finished && !waiting.is_empty() { keys::restore(waiting.drain(..).collect()); }
+        if waiting.is_empty() && config.suggests() && crate::transcript::interactive() && !turn_cancel.is_cancelled() && render::answered() {
+            crate::suggest::ask(&agent, quick_reasoning(&config, &current_model));
         }
     }
 

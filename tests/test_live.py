@@ -142,7 +142,7 @@ def main():
             line = next(i for i in range(len(rows) - 1, -1, -1) if rows[i].startswith(' ›'))
             assert rows[line].rstrip() == f' › {typed}'.rstrip(), text
             assert re.fullmatch('─+', rows[line - 1]), text
-            assert text.count('working · ') == 1 or 'enter confirm' in text, text
+            assert text.count('working · ') == 1 or 'esc deny' in text, text
             assert rows[-1].startswith('↑') and re.fullmatch('─+', rows[-3]), text
             return rows, line
 
@@ -200,7 +200,7 @@ def main():
             wait_for(lambda: 'working · 2s' in screen(), 'a running clock')
             send('y')  # Typed before the question: must not answer it.
             go()
-            wait_for(lambda: 'enter confirm' in screen(), 'question')
+            wait_for(lambda: 'esc deny' in screen(), 'question')
             time.sleep(.3)
             text = screen()
             if show: print(f'━━━ approval\n{text.rstrip()}')
@@ -215,7 +215,7 @@ def main():
             wait_for(lambda: 'TOOL-DONE' in screen() and 'working' not in screen(), 'tool result')
             text = everything()
             if show: print(f'━━━ done\n{screen().rstrip()}')
-            assert 'enter confirm' not in text and 'approval required' not in text and text.count('⎿ ✓') == 1
+            assert 'esc deny' not in text and 'approval required' not in text and text.count('⎿ ✓') == 1
             assert text.count('echo TOOL-OUTPUT') == 1, 'the call must be on screen once:\n' + text
             print('PASS: the clock runs in silence; early keys never answer an approval; one block per call')
 

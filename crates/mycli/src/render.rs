@@ -94,6 +94,9 @@ pub struct Renderer {
     todos: Option<Vec<Todo>>,
     /// Tool calls that are written but not finished, in order.
     calls: Vec<Call>,
+    /// `/btw` questions by number, and answers that wait for the end of the
+    /// text that is being written.
+    asides: Vec<(usize, Block)>,
     /// When the current reasoning began.
     think_since: std::time::Instant,
     /// Set once per turn, so the assistant's first text block gets a marker.
@@ -141,6 +144,7 @@ impl Renderer {
             pending: Vec::new(),
             todos: None,
             calls: Vec::new(),
+            asides: Vec::new(),
             think_since: std::time::Instant::now(),
             text_block_open: false,
             think_emitted: 0,
@@ -305,6 +309,7 @@ impl Renderer {
         self.think_pending_blank = false;
         self.flush_text_buffer();
         self.text_block_open = false;
+        self.print_asides();
         if transcript::working() {
             self.think_since = std::time::Instant::now();
             return transcript::generating(Some(Block::Reasoning { text: String::new(), since: self.think_since }));
@@ -420,6 +425,7 @@ impl Renderer {
         // With a live part the dialog has its own place and cannot collide.
         if !transcript::working() { self.await_permission_decision(); }
         self.text_block_open = false;
+        self.print_asides();
         if name == TODO_TOOL && transcript::working() {
             self.todos = Some(Todo::list(input));
             return;
@@ -480,6 +486,34 @@ impl Renderer {
         }
     }
 
+    /// The model has read messages the user sent during its work.
+    pub fn steered(&mut self, text: &str) {
+        self.flush();
+        self.text_block_open = false;
+        self.print_asides();
+        transcript::block(Block::Steering(text.into()));
+        transcript::touch();
+    }
+
+    /// A `/btw` question, or with an answer its end.
+    pub fn aside(&mut self, id: usize, question: String, answer: Option<Result<String, String>>) {
+        self.asides.retain(|(other, _)| *other != id);
+        self.asides.push((id, Block::Aside { question, answer }));
+        self.print_asides();
+    }
+
+    /// Print answers, but never into the middle of the model's text.
+    fn print_asides(&mut self) {
+        let free = !self.text_block_open && self.buffer.is_empty() && self.code.is_none();
+        for (id, block) in std::mem::take(&mut self.asides) {
+            if free && matches!(block, Block::Aside { answer: Some(_), .. }) { transcript::block(block); } else { self.asides.push((id, block)); }
+        }
+        transcript::asides(self.asides.iter().map(|(_, block)| match block {
+            Block::Aside { question, answer } => Block::Aside { question: question.clone(), answer: answer.clone() },
+            _ => unreachable!("only asides"),
+        }).collect());
+    }
+
     pub fn error(&mut self, msg: &str) {
         self.flush();
         transcript::block(Block::Error(msg.into()));
@@ -533,7 +567,12 @@ impl Renderer {
     /// The turn ended early.
     pub fn stopped(&mut self) {
         self.flush();
+        self.text_block_open = false;
         self.drop_calls();
+        // Open questions ended with the turn.
+        self.print_asides();
+        self.asides.clear();
+        transcript::asides(Vec::new());
         print_interrupted();
     }
 
@@ -542,6 +581,7 @@ impl Renderer {
         self.flush();
         self.text_block_open = false;
         self.drop_calls();
+        self.print_asides();
         println!();
     }
 

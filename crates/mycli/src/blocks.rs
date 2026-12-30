@@ -27,7 +27,8 @@ pub enum Block {
     /// A code block that arrives line by line.
     Code { language: String, text: String, first: bool, closed: bool },
     /// Answers to choose from, and which is selected.
-    Choice { labels: Vec<&'static str>, selected: usize },
+    /// With `typing` the keys still go to the input line.
+    Choice { labels: Vec<&'static str>, selected: usize, typing: bool },
     /// Reasoning, which grows while it streams.
     Thinking { title: bool, text: String },
     /// Reasoning in the live part: its last rows.
@@ -43,6 +44,10 @@ pub enum Block {
     ToolCall { name: String, summary: String, path: Option<String>, input: Option<String> },
     ToolResult { head: String, lines: Vec<String>, more: usize, is_error: bool, whole: bool },
     Approval(PermissionRequest),
+    /// A message the model read during its work.
+    Steering(String),
+    /// A `/btw` question and its answer, None while it is open.
+    Aside { question: String, answer: Option<Result<String, String>> },
     Error(String),
 }
 
@@ -169,7 +174,7 @@ impl Block {
     /// Roughly how much memory the content takes.
     pub fn len(&self) -> usize {
         match self {
-            Block::Text(text) | Block::Recall(text) | Block::Error(text)
+            Block::Text(text) | Block::Recall(text) | Block::Error(text) | Block::Steering(text)
             | Block::Answer { text, .. } | Block::Code { text, .. } | Block::Thinking { text, .. }
             | Block::Reasoning { text, .. } | Block::Thought { text, .. } => text.len(),
             Block::Calls(calls) => calls.iter().map(|call| call.json.len()).sum(),
@@ -177,6 +182,7 @@ impl Block {
             Block::ToolCall { summary, input, .. } => summary.len() + input.as_ref().map_or(0, String::len),
             Block::ToolResult { lines, .. } => lines.iter().map(String::len).sum(),
             Block::Approval(request) => request.tool_input.to_string().len(),
+            Block::Aside { question, answer } => question.len() + answer.as_ref().map_or(0, |a| match a { Ok(text) | Err(text) => text.len() }),
             Block::Rule { .. } | Block::Choice { .. } => 0,
         }
     }
@@ -195,7 +201,7 @@ impl Block {
                 if *closed { out.push_str(&view.bottom(width)); }
                 out
             }
-            Block::Choice { labels, selected } => draw_choice(labels, *selected),
+            Block::Choice { labels, selected, typing } => draw_choice(labels, *selected, *typing),
             Block::Thinking { title, text } => {
                 let title = if *title { format!("  {DIM}{ITALIC}✻ Thinking{RESET}\n") } else { String::new() };
                 format!("\n{title}{}", thinking_rows(text, thinking_width()))
@@ -221,6 +227,11 @@ impl Block {
             Block::ToolCall { name, summary, path, input } => draw_tool_call(name, summary, path.as_deref(), input.as_deref()),
             Block::ToolResult { head, lines, more, is_error, whole } => draw_tool_result(head, lines, *more, *is_error, *whole),
             Block::Approval(request) => draw_approval(request),
+            Block::Steering(text) => {
+                let rows: Vec<String> = ui::wrap(&crate::output_view::safe_text(text), ui::panel_width().saturating_sub(4));
+                format!("\n {ACCENT}{BOLD}›{RESET} {}\n   {DIM}sent into the work{RESET}\n", rows.join("\n   "))
+            }
+            Block::Aside { question, answer } => draw_aside(question, answer.as_ref()),
             Block::Error(message) => {
                 let mut panel = ui::Panel::new("Error", RED);
                 panel.text(message, RED);
@@ -250,6 +261,19 @@ fn draw_answer(text: &str, first: bool) -> String {
     // the marker goes on the line above rather than butting up against it.
     let framed = ui::strip_ansi(&rendered).trim_start().starts_with(|c| "╭┌├└╰│─".contains(c));
     format!("\n{ACCENT}●{RESET}{}{rendered}", if framed { "\n" } else { " " })
+}
+
+fn draw_aside(question: &str, answer: Option<&Result<String, String>>) -> String {
+    let question = crate::steer::one_line(question);
+    let Some(answer) = answer else {
+        return format!("\n  {ACCENT}btw{RESET}  {} {DIM}· asking{RESET}\n", ui::truncate(&question, ui::panel_width().saturating_sub(18)));
+    };
+    let mut panel = ui::Panel::new(format!("btw · {question}"), ACCENT);
+    match answer {
+        Ok(text) => for line in crate::markdown::render(text.trim(), panel.inner_width()).trim_end().lines() { panel.row(line.trim_end_matches('\r')); },
+        Err(error) => { panel.text(error, RED); }
+    }
+    format!("\n{}", panel.render())
 }
 
 // ─── Reasoning ──────────────────────────────────────────────────────────────
@@ -422,13 +446,13 @@ fn draw_approval(request: &PermissionRequest) -> String {
     format!("\r\n{}", panel.render())
 }
 
-fn draw_choice(labels: &[&str], selected: usize) -> String {
+fn draw_choice(labels: &[&str], selected: usize, typing: bool) -> String {
     let mut out = String::from("  ");
     for (at, label) in labels.iter().enumerate() {
-        out.push_str(&if at == selected { format!(" \x1b[7m {label} \x1b[0m") } else { format!(" {DIM} {label} {RESET}") });
+        out.push_str(&if at == selected { format!(" \x1b[{}m {label} \x1b[0m", if typing { 4 } else { 7 }) } else { format!(" {DIM} {label} {RESET}") });
     }
     // The line is redrawn in place, so it must never wrap.
-    let hint = "   ←→ move · enter confirm · esc deny";
+    let hint = if typing { "   typing · ←→ choose · esc deny" } else { "   ←→ move · enter confirm · esc deny" };
     if ui::display_width(&out) + ui::display_width(hint) < ui::term_width() { out.push_str(&format!("{DIM}{hint}{RESET}")); }
     out
 }

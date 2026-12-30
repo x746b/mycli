@@ -367,8 +367,27 @@ async fn save_interrupted_response(agent: &Agent, text: &str, thinking: &str) ->
     if !thinking.is_empty() {
         message.metadata = Some(MessageMetadata { provider_data: serde_json::json!({"interrupted_reasoning": thinking}), ..Default::default() });
     }
-    agent.messages.lock().push(message);
+    agent.push_written(message);
     agent.persist_context().await
+}
+
+/// Move waiting messages of the user into the conversation. Only where another
+/// request follows, so that none is left without an answer.
+async fn deliver(agent: &Agent, event_tx: &mpsc::Sender<AgentEvent>, turn: u32) -> Result<bool> {
+    if turn >= agent.max_turns || agent.cancel_token.is_cancelled() { return Ok(false); }
+    let text = {
+        // Under the lock, a message is always in exactly one of the two places.
+        let mut waiting = agent.inbox.0.lock();
+        if waiting.is_empty() { return Ok(false); }
+        let text = waiting.join("\n\n");
+        agent.messages.lock().push(Message::user(format!("{}{text}", crate::STEERING_NOTE)));
+        waiting.clear();
+        text
+    };
+    agent.persist_context().await?;
+    let _ = event_tx.send(AgentEvent::Steered(text.clone())).await;
+    agent.emit(AgentEvent::Steered(text));
+    Ok(true)
 }
 
 /// Run the agent without streaming (blocking until complete).
@@ -398,6 +417,7 @@ pub async fn run_agent_streaming(
     agent: &Agent, prompt: &str, event_tx: mpsc::Sender<AgentEvent>, control_rx: mpsc::Receiver<AgentControl>,
 ) -> Result<AgentOutput> {
     let result = run_agent_streaming_inner(agent, prompt, event_tx, control_rx).await;
+    *agent.writing.lock() = Default::default();
     agent.repair_interrupted_tools();
     // Also checkpoint errors/cancellation; a normal stop is not required for saving.
     agent.persist_context().await?;
@@ -572,11 +592,13 @@ async fn run_agent_streaming_inner(
             match &event {
                 StreamEvent::TextDelta { text, .. } => {
                     partial_text.push_str(text);
+                    agent.writing.lock().1.push_str(text);
                     let _ = event_tx.send(AgentEvent::TextDelta(text.clone())).await;
                     agent.emit(AgentEvent::TextDelta(text.clone()));
                 }
                 StreamEvent::ThinkingDelta { thinking, .. } => {
                     partial_thinking.push_str(thinking);
+                    agent.writing.lock().0.push_str(thinking);
                     let _ = event_tx
                         .send(AgentEvent::ThinkingDelta(thinking.clone()))
                         .await;
@@ -635,7 +657,7 @@ async fn run_agent_streaming_inner(
         });
 
         // Add assistant message to history
-        agent.messages.lock().push(response.message.clone());
+        agent.push_written(response.message.clone());
         agent.persist_context().await?;
 
         // Fire PostModelTurn hooks
@@ -669,7 +691,7 @@ async fn run_agent_streaming_inner(
 
         // Handle stop reason
         match &response.stop_reason {
-            StopReason::EndTurn => break,
+            StopReason::EndTurn => if !deliver(agent, &event_tx, turn).await? { break },
             StopReason::ToolUse => {
                 // Process tool calls
                 let tool_use_blocks: Vec<(String, String, serde_json::Value)> = response
@@ -777,13 +799,16 @@ async fn run_agent_streaming_inner(
                         });
                     }
                 }
+                deliver(agent, &event_tx, turn).await?;
             }
             StopReason::MaxTokens => {
                 // Inject continuation message
-                agent
-                    .messages
-                    .lock()
-                    .push(Message::user("Continue from where you left off."));
+                if !deliver(agent, &event_tx, turn).await? && turn < agent.max_turns && !agent.cancel_token.is_cancelled() {
+                    agent
+                        .messages
+                        .lock()
+                        .push(Message::user("Continue from where you left off."));
+                }
             }
             _ => break,
         }
@@ -948,5 +973,90 @@ mod output_budget_tests {
         let tools = vec![ToolDefinition { name: "test".into(), description: "x".repeat(10000), input_schema: serde_json::json!({}) }];
         assert!(fit_request(&mut [], &tools, None, 8192, 2048).is_err());
         assert!(fit_request(&mut [], &[], None, 1024, 2048).is_err());
+    }
+}
+
+#[cfg(test)]
+mod steering_tests {
+    use super::*;
+    use cersei_provider::{CompletionStream, Provider, ProviderCapabilities};
+    use parking_lot::Mutex;
+
+    /// Sends a message into the inbox during each request, then plays the step:
+    /// a tool call for true, a final answer for false.
+    struct Busy { steps: Mutex<Vec<(Option<&'static str>, bool)>>, inbox: Mutex<Option<crate::Inbox>>, seen: Arc<Mutex<Vec<Vec<Message>>>> }
+
+    #[async_trait::async_trait]
+    impl Provider for Busy {
+        fn name(&self) -> &str { "busy" }
+        fn context_window(&self, _: &str) -> u64 { 100_000 }
+        fn capabilities(&self, _: &str) -> ProviderCapabilities { Default::default() }
+        async fn complete(&self, request: CompletionRequest) -> Result<CompletionStream> {
+            self.seen.lock().push(request.messages);
+            let (message, call) = self.steps.lock().remove(0);
+            if let Some(message) = message { self.inbox.lock().as_ref().unwrap().push(message.into()); }
+            let (tx, rx) = mpsc::channel(8);
+            let id = format!("call{}", self.seen.lock().len());
+            let mut events = vec![StreamEvent::MessageStart { id: "m".into(), model: "m".into() }];
+            if call {
+                events.push(StreamEvent::ContentBlockStart { index: 0, block_type: "tool_use".into(), id: Some(id), name: Some("Nothing".into()) });
+                events.push(StreamEvent::InputJsonDelta { index: 0, partial_json: "{}".into() });
+            } else {
+                events.push(StreamEvent::ContentBlockStart { index: 0, block_type: "text".into(), id: None, name: None });
+                events.push(StreamEvent::TextDelta { index: 0, text: "answer".into() });
+            }
+            events.push(StreamEvent::ContentBlockStop { index: 0 });
+            events.push(StreamEvent::MessageDelta { stop_reason: Some(if call { StopReason::ToolUse } else { StopReason::EndTurn }), usage: None });
+            events.push(StreamEvent::MessageStop);
+            for event in events { tx.send(event).await.unwrap(); }
+            Ok(CompletionStream::new(rx))
+        }
+    }
+
+    fn agent(max_turns: u32, steps: &[(Option<&'static str>, bool)]) -> (Agent, Arc<Mutex<Vec<Vec<Message>>>>) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let provider = Arc::new(Busy { steps: Mutex::new(steps.to_vec()), inbox: Mutex::new(None), seen: seen.clone() });
+        let agent = Agent::builder().shared_provider(provider.clone()).max_turns(max_turns).build().unwrap();
+        *provider.inbox.lock() = Some(agent.inbox());
+        (agent, seen)
+    }
+
+    #[tokio::test]
+    async fn a_message_follows_the_tool_result_and_extends_the_final_answer() {
+        let (agent, seen) = agent(10, &[(Some("first"), true), (Some("second"), false), (None, false)]);
+        agent.run("task").await.unwrap();
+        let seen = seen.lock();
+        assert_eq!(seen.len(), 3, "a message during the final answer adds a request");
+        let texts = |at: usize| seen[at].iter().map(|m| m.get_all_text()).collect::<Vec<_>>();
+        assert!(matches!(seen[1][2].content_blocks()[0], ContentBlock::ToolResult { .. }));
+        assert_eq!(seen[1][3].get_all_text(), format!("{}first", crate::STEERING_NOTE));
+        assert_eq!(texts(2)[4..], ["answer".to_string(), format!("{}second", crate::STEERING_NOTE)]);
+        assert!(agent.inbox().waiting().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_message_without_a_following_request_stays_in_the_inbox() {
+        let (agent, _) = agent(1, &[(Some("late"), true)]);
+        agent.run("task").await.unwrap();
+        assert_eq!(agent.inbox().take(), ["late"]);
+        assert!(!agent.messages().iter().any(|m| m.get_all_text().contains("late")));
+    }
+
+    #[tokio::test]
+    async fn a_side_question_is_valid_while_a_tool_runs_and_leaves_no_trace() {
+        let (agent, seen) = agent(1, &[(None, false), (None, false)]);
+        agent.messages.lock().extend([Message::user("task"), Message::assistant_blocks(vec![
+            ContentBlock::ToolUse { id: "a".into(), name: "Bash".into(), input: serde_json::json!({}) }])]);
+        agent.side_question("how far?", 100, (None, None)).await.unwrap();
+        *agent.writing.lock() = (String::new(), "half an ans".into());
+        agent.messages.lock().truncate(1);
+        agent.side_question("and now?", 100, (None, None)).await.unwrap();
+        let seen = seen.lock();
+        assert!(matches!(&seen[0][2].content_blocks()[0], ContentBlock::ToolResult { tool_use_id, .. } if tool_use_id == "a"));
+        assert!(seen[0][3].get_all_text().ends_with("how far?"));
+        assert_eq!(seen[1].len(), 1, "no two user messages in a row");
+        let text = seen[1][0].get_all_text();
+        assert!(text.starts_with("task") && text.contains("half an ans") && text.ends_with("and now?"));
+        assert_eq!(agent.messages().len(), 1);
     }
 }

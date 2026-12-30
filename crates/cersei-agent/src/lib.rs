@@ -33,6 +33,43 @@ use tokio::sync::{broadcast, mpsc};
 pub use events::{AgentStream, CompactReason, WarningState};
 pub use reporters::Reporter;
 
+// ─── Inbox ───────────────────────────────────────────────────────────────────
+
+/// Messages for a running agent. It reads them before its next request to the
+/// model, so nothing is interrupted. Those still here when the run has ended
+/// were not delivered.
+#[derive(Clone, Default)]
+pub struct Inbox(Arc<parking_lot::Mutex<Vec<String>>>);
+
+impl Inbox {
+    pub fn push(&self, message: String) { if !message.trim().is_empty() { self.0.lock().push(message); } }
+    /// Take the latest message back.
+    pub fn pop(&self) -> Option<String> { self.0.lock().pop() }
+    pub fn take(&self) -> Vec<String> { std::mem::take(&mut *self.0.lock()) }
+    pub fn waiting(&self) -> Vec<String> { self.0.lock().clone() }
+}
+
+/// First line of a message that arrived during the work. Without it small
+/// models take the message for a new task and drop the one they are at.
+pub const STEERING_NOTE: &str = "[Sent while you were working. Take it into account and go on with the task, unless it says otherwise.]\n";
+
+/// How much of an unfinished answer a side question shows the model.
+const PROGRESS_CHARS: usize = 6000;
+
+/// Calls without a result, in order.
+fn open_tool_calls(messages: &[Message]) -> Vec<String> {
+    let mut open: Vec<String> = Vec::new();
+    for block in messages.iter().flat_map(|message| message.content_blocks()) {
+        match block {
+            ContentBlock::ToolUse { id, .. } => open.push(id),
+            // Some servers send several calls with the same empty id.
+            ContentBlock::ToolResult { tool_use_id, .. } => if let Some(at) = open.iter().position(|id| *id == tool_use_id) { open.remove(at); },
+            _ => {}
+        }
+    }
+    open
+}
+
 // ─── Agent output ────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone)]
@@ -96,6 +133,9 @@ pub struct Agent {
     compact_threshold: f64,
     tool_result_budget: usize,
     messages: Arc<parking_lot::Mutex<Vec<Message>>>,
+    inbox: Inbox,
+    /// Reasoning and text of the answer that is being generated.
+    writing: parking_lot::Mutex<(String, String)>,
     cumulative_usage: Arc<parking_lot::Mutex<Usage>>,
     cancel_token: tokio_util::sync::CancellationToken,
     pub(crate) context_window: u64,
@@ -124,9 +164,28 @@ impl Agent {
     /// the agent's lifetime; dropping the future ends the request.
     pub fn aside(&self, question: &str, max_tokens: u32, reasoning: (Option<String>, Option<bool>))
         -> impl std::future::Future<Output = Result<String>> + Send + 'static {
-        let mut messages = self.messages();
+        self.aside_from(self.messages(), question, max_tokens, reasoning)
+    }
+
+    fn aside_from(&self, mut messages: Vec<Message>, question: &str, max_tokens: u32, reasoning: (Option<String>, Option<bool>))
+        -> impl std::future::Future<Output = Result<String>> + Send + 'static {
         runner::apply_tool_result_budget(&mut messages, self.tool_result_budget);
-        messages.push(Message::user(question));
+        // Servers reject calls without a result.
+        let open = open_tool_calls(&messages);
+        if !open.is_empty() {
+            messages.push(Message::user_blocks(open.into_iter().map(|id| ContentBlock::ToolResult {
+                tool_use_id: id, is_error: None, content: ToolResultContent::Text("[This call is running in the foreground right now. Its result will follow; nothing is known about it yet.]".into()),
+            }).collect()));
+        }
+        // Some chat templates reject two user messages in a row.
+        match messages.last_mut() {
+            Some(Message { role: Role::User, content: MessageContent::Text(text), .. }) => { text.push_str("\n\n"); text.push_str(question); }
+            // The first message after a compaction.
+            Some(Message { role: Role::User, content: MessageContent::Blocks(blocks), .. })
+                if !blocks.iter().any(|block| matches!(block, ContentBlock::ToolResult { .. })) =>
+                blocks.push(ContentBlock::Text { text: format!("\n\n{question}") }),
+            _ => messages.push(Message::user(question)),
+        }
         let mut options = self.generation_options();
         if let Some(effort) = reasoning.0 { options.set("reasoning_effort", effort); }
         if let Some(on) = reasoning.1 { options.set("thinking", on); }
@@ -143,6 +202,37 @@ impl Agent {
             usage.lock().merge(&response.usage);
             Ok(response.message.get_all_text())
         }
+    }
+
+    /// Answer a question of the user beside the conversation, also while the
+    /// agent works. See [`Agent::aside`].
+    pub fn side_question(&self, question: &str, max_tokens: u32, reasoning: (Option<String>, Option<bool>))
+        -> impl std::future::Future<Output = Result<String>> + Send + 'static {
+        let mut text = String::from("[Side question from the user. Your work goes on separately and will not see it. \
+Answer briefly from what you know now. Do not call tools and do not continue the task here.]\n");
+        // Together, or a finished answer could be in both.
+        let (messages, (thinking, answer)) = {
+            let messages = self.messages.lock();
+            (messages.clone(), self.writing.lock().clone())
+        };
+        for (what, written) in [("reasoning", thinking), ("answer", answer)] {
+            if written.trim().is_empty() { continue; }
+            let skip = written.chars().count().saturating_sub(PROGRESS_CHARS);
+            let end: String = written.chars().skip(skip).collect();
+            text.push_str(&format!("<unfinished_{what}>\n{end}\n</unfinished_{what}>\n"));
+        }
+        text.push_str(question);
+        self.aside_from(messages, &text, max_tokens, reasoning)
+    }
+
+    /// For messages to the agent while it works.
+    pub fn inbox(&self) -> Inbox { self.inbox.clone() }
+
+    /// The answer that was being generated is now part of the conversation.
+    pub(crate) fn push_written(&self, message: Message) {
+        let mut messages = self.messages.lock();
+        messages.push(message);
+        *self.writing.lock() = Default::default();
     }
 
     pub fn auto_compaction_paused(&self) -> bool {
@@ -225,16 +315,7 @@ impl Agent {
     /// Interrupted tools have unknown outcomes. Record that fact, never replay them.
     pub(crate) fn repair_interrupted_tools(&self) {
         let mut messages = self.messages.lock();
-        let mut pending: Vec<String> = Vec::new();
-        for message in messages.iter() {
-            for block in message.content_blocks() {
-                match block {
-                    ContentBlock::ToolUse { id, .. } => pending.push(id),
-                    ContentBlock::ToolResult { tool_use_id, .. } => pending.retain(|id| *id != tool_use_id),
-                    _ => {}
-                }
-            }
-        }
+        let pending = open_tool_calls(&messages);
         if !pending.is_empty() {
             messages.push(Message::user_blocks(pending.into_iter().map(|id| ContentBlock::ToolResult {
                 tool_use_id: id, is_error: Some(true),
@@ -276,7 +357,7 @@ impl Agent {
             }
         });
 
-        AgentStream::new(event_rx, control_tx)
+        AgentStream::new(event_rx, control_tx, self.inbox())
     }
 
     /// Multi-turn: send a follow-up message in the same conversation.
@@ -656,6 +737,8 @@ impl AgentBuilder {
             compact_threshold: self.compact_threshold,
             tool_result_budget: self.tool_result_budget,
             messages: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            inbox: Inbox::default(),
+            writing: Default::default(),
             cumulative_usage: Arc::new(parking_lot::Mutex::new(Usage::default())),
             cancel_token: self
                 .cancel_token

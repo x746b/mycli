@@ -519,7 +519,10 @@ request settings, so compare controls in a fresh conversation.
 |-----|--------|
 | `Ctrl+U` | Clear the entire current input, including multiline pastes, from any cursor position; also text typed while the model works |
 | `Ctrl+Y` | Restore the text cleared with Ctrl+U |
-| `Esc` | Interrupt the running turn, at any point during generation |
+| `Enter` | While the model works: queue the text as the next prompt |
+| `Ctrl+X` | While the model works: send the text into the work; the model reads it before its next step. On an empty line, do that with the queued prompts |
+| `↑` | While the model works, on an empty line: take the last unsent message back |
+| `Esc` | Interrupt the running turn, at any point during generation; unsent messages return to the input line |
 | `Ctrl+O` | Open or fold the reasoning in the whole conversation (works at the prompt *and* mid-turn) |
 | `Ctrl+T` | Browse full tool output; queues the viewer while a turn runs |
 | `Ctrl+C` | Interrupt the current turn (twice in quick succession to force exit) |
@@ -530,6 +533,26 @@ request settings, so compare controls in a fresh conversation.
 | `Enter` / `Esc` | Confirm / deny an approval dialog |
 
 All pickers use arrow keys to navigate, Enter to confirm, and Esc to cancel. All switches are hot — model, provider, tool tier, and persona can change mid-session without restarting.
+
+#### While the model works
+
+You can write at any time. **Enter** queues the text as the next prompt. **Ctrl+X** sends
+it into the running work: nothing is interrupted, and the model reads it before its next
+step, which is after the tool calls that are running now. If it is already writing its
+final answer, it goes on with your message afterwards. Unsent messages are listed above
+the input line. After Esc or an error none of them is sent; they return to the input line.
+Commands such as `/compact` are always queued.
+
+`/btw <question>` asks something beside the conversation, for example how far the work is.
+The model answers at once from what it knows now, while the work goes on. Neither question
+nor answer becomes part of the conversation or the session. It is one more request with
+the whole context, so it costs tokens with cloud models. It also works at the prompt.
+
+An approval question waits until you have stopped typing for a second. If your message is
+unfinished then, the keyboard stays with it: the question takes keys once you have sent or
+cleared the message, or pressed an arrow key. So no letter of a message approves a command.
+
+#### Stopping the model
 
 During generation, press **Ctrl+C once** or **Esc** to cancel the request,
 then enter your correction at the next prompt. mycli closes the HTTP stream,

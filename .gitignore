@@ -5,3 +5,4 @@ bench/__pycache__/
 /mycli
 /bin/
 /latex_test.md
+/mycli-[0-9]*

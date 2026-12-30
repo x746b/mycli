@@ -42,9 +42,59 @@ static PARKED: AtomicBool = AtomicBool::new(false);
 /// ahead still works.
 static TYPEAHEAD: Mutex<String> = Mutex::new(String::new());
 
-/// Longest run of type-ahead kept. A key held down should not grow without
-/// bound.
-const TYPEAHEAD_CAP: usize = 4096;
+/// Longest text kept. A key held down should not grow without bound.
+const TYPEAHEAD_CAP: usize = 256 * 1024;
+
+/// The last key press that was meant as text.
+static TYPED_AT: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Whether the user is in the middle of typing. A question that appears now
+/// would be answered by the next letter.
+pub fn typing() -> bool {
+    TYPED_AT.lock().is_some_and(|at| at.elapsed() < Duration::from_secs(1))
+}
+
+/// Put text on the next input line, before what was typed ahead.
+pub fn restore(texts: Vec<String>) {
+    let mut buf = TYPEAHEAD.lock();
+    let typed = std::mem::take(&mut *buf);
+    // A command in front would take the prompts after it as its arguments.
+    let (commands, prompts): (Vec<_>, Vec<_>) = texts.into_iter().chain((!typed.is_empty()).then_some(typed))
+        .partition(|text| text.trim_start().starts_with('/'));
+    *buf = prompts.into_iter().chain(commands).collect::<Vec<_>>().join("\n");
+}
+
+pub fn typed() -> String { TYPEAHEAD.lock().clone() }
+
+/// Whether an unfinished message is on the input line.
+pub fn drafting() -> bool { !TYPEAHEAD.lock().trim().is_empty() }
+
+/// How long after an answer a key press still belongs to it.
+pub const SETTLE: Duration = Duration::from_millis(400);
+
+/// When the last approval question was answered, and the key that did it.
+static ANSWERED: Mutex<Option<(Instant, char)>> = Mutex::new(None);
+pub fn answered(key: char) { *ANSWERED.lock() = Some((Instant::now(), key)); }
+pub fn since_answer() -> Option<Duration> { ANSWERED.lock().map(|(at, _)| at.elapsed()) }
+
+/// The second half of a double key press on a question is not a message.
+/// Anything else is kept, however soon it comes.
+fn leftover(c: char) -> bool {
+    let mut last = ANSWERED.lock();
+    let same = last.is_some_and(|(at, key)| at.elapsed() < SETTLE && key == c.to_ascii_lowercase());
+    // Once: the third one is meant. The time still counts for the next question.
+    if same { if let Some((_, key)) = &mut *last { *key = '\0'; } }
+    same
+}
+
+/// Have the terminal mark pasted text, so its line ends do not send it.
+fn mark_pastes(on: bool) {
+    use std::io::Write;
+    if !crate::transcript::interactive() { return; }
+    let mut out = std::io::stdout().lock();
+    let _ = out.write_all(if on { b"\x1b[?2004h" } else { b"\x1b[?2004l" });
+    let _ = out.flush();
+}
 
 /// Take everything typed during the last turn, clearing the buffer.
 pub fn take_typeahead() -> String {
@@ -142,6 +192,7 @@ impl KeyWatcher {
             return None;
         }
         enter();
+        mark_pastes(true);
         let stop = Arc::new(AtomicBool::new(false));
         WATCHING.store(true, Ordering::SeqCst);
         PARK_REQUESTED.store(false, Ordering::SeqCst);
@@ -164,26 +215,49 @@ impl Drop for KeyWatcher {
         }
         WATCHING.store(false, Ordering::SeqCst);
         PARKED.store(false, Ordering::SeqCst);
+        mark_pastes(false);
         exit();
     }
 }
 
-/// Keep a key for the next prompt. Enter is not kept: text typed ahead waits
-/// there for the user to send it.
-fn type_ahead(code: crossterm::event::KeyCode, modifiers: crossterm::event::KeyModifiers) {
+/// Edit or send the text typed while the model works. Without a session on
+/// screen Enter does nothing: nobody would send what is queued.
+pub fn type_ahead(code: crossterm::event::KeyCode, modifiers: crossterm::event::KeyModifiers) {
     use crossterm::event::{KeyCode, KeyModifiers};
+    let session = crate::transcript::interactive();
     let mut buf = TYPEAHEAD.lock();
     match code {
+        KeyCode::Enter if session => crate::steer::send(&std::mem::take(&mut *buf), false),
+        KeyCode::Char('x' | 'X') if session && modifiers.contains(KeyModifiers::CONTROL) =>
+            crate::steer::send(&std::mem::take(&mut *buf), true),
+        KeyCode::Up if session && buf.is_empty() => {
+            if let Some(text) = crate::steer::recall() { *buf = text; }
+        }
         KeyCode::Char(c) if !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
+            if buf.is_empty() && leftover(c) { return; }
             if buf.len() < TYPEAHEAD_CAP { buf.push(c); }
         }
         KeyCode::Backspace => { buf.pop(); }
         KeyCode::Char('u') if modifiers.contains(KeyModifiers::CONTROL) => buf.clear(),
         _ => return,
     }
+    show(buf);
+}
+
+fn show(buf: parking_lot::MutexGuard<'_, String>) {
+    *TYPED_AT.lock() = Some(Instant::now());
     let text = buf.clone();
     drop(buf);
     crate::transcript::typed(&text);
+}
+
+pub fn paste(text: &str) {
+    // It is shown and later edited, so it must not control the terminal.
+    let text = crate::output_view::safe_text(&text.replace("\r\n", "\n").replace('\r', "\n"));
+    let mut buf = TYPEAHEAD.lock();
+    let room = TYPEAHEAD_CAP.saturating_sub(buf.len());
+    buf.extend(text.chars().scan(0, |used, c| { *used += c.len_utf8(); (*used <= room).then_some(c) }));
+    show(buf);
 }
 
 /// Move keys that were already typed into the type-ahead buffer.
@@ -197,6 +271,7 @@ pub fn stash_pending() {
     while let Ok(true) = event::poll(Duration::ZERO) {
         match event::read() {
             Ok(Event::Key(key)) => type_ahead(key.code, key.modifiers),
+            Ok(Event::Paste(text)) => paste(&text),
             Ok(_) => {}
             Err(_) => return,
         }
@@ -225,11 +300,10 @@ fn watch(stop: Arc<AtomicBool>, cancel: CancellationToken) {
         if PARK_REQUESTED.load(Ordering::SeqCst) {
             continue;
         }
-        let Ok(Event::Key(KeyEvent {
-            code, modifiers, ..
-        })) = event::read()
-        else {
-            continue;
+        let (code, modifiers) = match event::read() {
+            Ok(Event::Key(KeyEvent { code, modifiers, .. })) => (code, modifiers),
+            Ok(Event::Paste(text)) => { paste(&text); continue; }
+            _ => continue,
         };
 
         match code {

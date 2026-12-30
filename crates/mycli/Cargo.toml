@@ -1,6 +1,6 @@
 [package]
 name = "mycli"
-version = "3.2.0"
+version = "3.3.0"
 edition = "2021"
 license = "MIT"
 description = "Lightweight AI coding CLI — local-first (oMLX), cloud-ready (Kimi, DeepSeek)"
@@ -47,6 +47,7 @@ serde_json = { workspace = true }
 reqwest = { version = "0.12", features = ["json", "blocking", "native-tls"], default-features = false }
 
 # Async
+futures = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 

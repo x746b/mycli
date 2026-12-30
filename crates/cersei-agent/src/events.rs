@@ -58,6 +58,9 @@ pub enum AgentEvent {
     // Permission interaction
     PermissionRequired(PermissionRequest),
 
+    /// Messages from the [`Inbox`](crate::Inbox) are now part of the conversation.
+    Steered(String),
+
     // Turn lifecycle
     TurnStart {
         turn: u32,
@@ -156,14 +159,16 @@ pub enum CompactReason {
 pub struct AgentStream {
     rx: mpsc::Receiver<AgentEvent>,
     control_tx: mpsc::Sender<AgentControl>,
+    inbox: crate::Inbox,
 }
 
 impl AgentStream {
     pub(crate) fn new(
         rx: mpsc::Receiver<AgentEvent>,
         control_tx: mpsc::Sender<AgentControl>,
+        inbox: crate::Inbox,
     ) -> Self {
-        Self { rx, control_tx }
+        Self { rx, control_tx, inbox }
     }
 
     /// Respond to a PermissionRequired event.
@@ -179,11 +184,9 @@ impl AgentStream {
         let _ = self.control_tx.try_send(AgentControl::Cancel);
     }
 
-    /// Inject a user message mid-stream.
+    /// Give the model a user message before its next step.
     pub fn inject_message(&self, message: String) {
-        let _ = self
-            .control_tx
-            .try_send(AgentControl::InjectMessage(message));
+        self.inbox.push(message);
     }
 
     /// Receive the next event.
@@ -228,6 +231,4 @@ pub(crate) enum AgentControl {
         decision: PermissionDecision,
     },
     Cancel,
-    #[allow(dead_code)]
-    InjectMessage(String),
 }

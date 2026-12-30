@@ -110,6 +110,8 @@ struct Live {
     stopping: bool,
     /// Typed ahead for the next prompt.
     typed: String,
+    /// `/btw` questions and answers that are not printed yet.
+    asides: Vec<Block>,
     /// The rows on screen, and the clock they show.
     painted: Vec<String>,
     clock: u64,
@@ -240,12 +242,25 @@ impl Transcript {
                     dock.extend(crate::blocks::todo_rows(&self.todos));
                     clock.push_str(&format!(" · {done} of {} done", self.todos.len()));
                 }
+                if !live.typed.trim().is_empty() && !live.stopping { clock.push_str(" · enter queues · ctrl+x sends into the work"); }
                 dock.push(String::new());
                 dock.push(format!("  {DIM}{clock}{RESET}"));
+                dock.extend(crate::steer::rows());
             }
         }
         dock.push(format!("{DIM}{}{RESET}", "─".repeat(crate::ui::text_width())));
-        dock.push(format!("{}{}", crate::ui::PROMPT, last_columns(&live.typed, cols.saturating_sub(4))));
+        dock.push(format!("{}{}", crate::ui::PROMPT, last_columns(&typed_line(&live.typed), cols.saturating_sub(4))));
+        if live.dialog.is_none() && !live.asides.is_empty() {
+            // Half of what is left, so that the work stays visible. An answer
+            // that does not fit is printed in full a little later.
+            let most = room.saturating_sub(dock.len()) / 2;
+            let mut asides: Vec<String> = live.asides.iter().flat_map(|aside| aside.draw().trim_matches('\n').split('\n').map(String::from).collect::<Vec<_>>()).collect();
+            if asides.len() > most {
+                asides.truncate(most.saturating_sub(1));
+                if most > 0 { asides.push(format!("  {DIM}… all of it follows below{RESET}")); }
+            }
+            dock.splice(0..0, asides);
+        }
         fit_dock(&mut dock, live.dialog.is_some(), room);
 
         let block = if live.dialog.is_some() { &live.about } else { &live.block };
@@ -334,6 +349,11 @@ fn erase(rows: usize) -> String {
     out
 }
 
+/// Typed text on one line; a space at the end stays visible as the cursor moves.
+fn typed_line(text: &str) -> String {
+    if text.contains(char::is_control) { crate::output_view::safe_text(text).replace('\n', " ⏎ ").replace('\t', " ") } else { text.into() }
+}
+
 /// The end of `text` that fits into `cols` columns.
 fn last_columns(text: &str, cols: usize) -> String {
     let mut used = 0;
@@ -404,7 +424,7 @@ pub struct Working(());
 pub fn work() -> Option<Working> {
     let mut t = TRANSCRIPT.lock();
     if !t.on { return None; }
-    t.live = Some(Live { since: Instant::now(), block: None, dialog: None, about: None, stopping: false, typed: String::new(), painted: Vec::new(), clock: u64::MAX, changed: true });
+    t.live = Some(Live { since: Instant::now(), block: None, dialog: None, about: None, stopping: false, typed: crate::keys::typed(), asides: Vec::new(), painted: Vec::new(), clock: u64::MAX, changed: true });
     let text = t.emit("");
     write(&mut io::stdout(), &text);
     Some(Working(()))
@@ -491,6 +511,12 @@ pub fn stopping() -> bool {
 
 /// Show the text typed for the next prompt.
 pub fn typed(text: &str) { change(|live| live.typed = text.into()); }
+
+/// Show `/btw` questions that are open and answers that must wait.
+pub fn asides(blocks: Vec<Block>) { change(|live| live.asides = blocks); }
+
+/// Unsent messages changed.
+pub fn touch() { change(|_| {}); }
 
 /// Empty the screen and forget what was on it.
 pub fn clear() {
@@ -687,11 +713,11 @@ mod tests {
     #[test]
     fn live_rows_keep_the_input_line_last_and_do_not_jump() {
         let mut t = transcript();
-        t.live = Some(Live { since: Instant::now(), block: Some(Block::Text("a\nb\nc\n".into())), dialog: None, about: None, stopping: false,
+        t.live = Some(Live { since: Instant::now(), block: Some(Block::Text("a\nb\nc\n".into())), dialog: None, about: None, stopping: false, asides: Vec::new(),
             typed: "next".into(), painted: Vec::new(), clock: 0, changed: true });
         let rows = |t: &Transcript, height| t.live_rows("", height).iter().map(|row| crate::ui::strip_ansi(row)).collect::<Vec<_>>();
         let first = rows(&t, 0);
-        assert_eq!(first[..5], ["a", "b", "c", "", "  working · 0s"]);
+        assert_eq!(first[..5], ["a", "b", "c", "", "  working · 0s · enter queues · ctrl+x sends into the work"]);
         assert_eq!(first.last().unwrap(), " › next");
         t.live.as_mut().unwrap().block = None;
         let shorter = rows(&t, first.len());

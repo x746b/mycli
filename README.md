@@ -13,6 +13,8 @@ One native Rust binary for Linux and macOS. Cloud models work too.
   by, then folds to one line. [More](docs/USAGE.md#live-output)
 - **Helper agents** take on big searches in a context of their own and come back with a short
   report. [More](docs/USAGE.md#helper-agents)
+- **Talk to it while it works.** Ctrl+X sends a hint into the running work, Enter queues the
+  next prompt, `/btw` asks how it is going. [More](docs/USAGE.md#while-the-model-works)
 - **Finishes your words** while you type and suggests your next prompt.
   [More](docs/USAGE.md#word-prediction)
 

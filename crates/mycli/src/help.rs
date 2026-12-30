@@ -166,6 +166,9 @@ pub const GROUPS: &[Group] = &[
             usages: &[usage!("/usage", "Show balances for configured cloud providers")], notes: &[] },
     ]},
     Group { title: "Session control", commands: &[
+        Command { name: "btw", aliases: &[], summary: "Ask beside the conversation, also while the model works",
+            usages: &[usage!("/btw <question>", "Answered at once from what the model knows now; not added to the conversation")],
+            notes: &["The work goes on meanwhile and does not see the question."] },
         Command { name: "settings", aliases: &[], summary: "All settings in a clickable menu",
             usages: &[usage!("/settings", "Change settings for this session, or save them to config.toml")],
             notes: &["Mouse or keyboard: arrows and Tab move, left/right change, Enter edits, a applies, s saves, Esc cancels."] },
@@ -194,6 +197,9 @@ pub const GROUPS: &[Group] = &[
 ];
 
 const SHORTCUTS: &[(&str, &str)] = &[
+    ("enter", "While the model works: queue the text as the next prompt"),
+    ("ctrl+x", "While the model works: send the text into the work, read at its next step"),
+    ("up", "While the model works: take the last unsent message back"),
     ("ctrl+u", "Clear the entire input (ctrl+y restores it)"),
     ("ctrl+o", "Show or fold the model's thinking"),
     ("ctrl+t", "Browse full tool output (queued while a turn runs)"),

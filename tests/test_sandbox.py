@@ -182,10 +182,10 @@ web_search=false
         os.write(fd, b'y')
         time.sleep(.5)
         os.write(fd, b'yyyyyyyyyyyyyyyy')
-        expect(b'enter confirm', mark)
+        expect('typing · ←→'.encode(), mark)
         time.sleep(.5)
         assert not (project / 'typed.txt').exists(), seen
-        os.write(fd, b'n')
+        os.write(fd, b'\x1b')  # letters go on with the message, Esc answers
         done = expect(b'ALL DONE', mark)
         os.write(fd, b'abcdefghijklmnop')  # a burst just as the answer ends
         # Shown while the answer ends, then handed to the line editor, which

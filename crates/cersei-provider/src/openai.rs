@@ -463,6 +463,14 @@ impl Provider for OpenAi {
                                         Err(_) => continue,
                                     };
 
+                                    // Servers report a failure after the headers this way.
+                                    if let Some(error) = json.get("error").filter(|error| !error.is_null()) {
+                                        let message = error["message"].as_str().or(error.as_str())
+                                            .map_or_else(|| error.to_string(), String::from);
+                                        let _ = tx.send(StreamEvent::Error { message }).await;
+                                        return;
+                                    }
+
                                     let choice = &json["choices"][0];
 
                                     // Track finish_reason

@@ -27,6 +27,10 @@ pub fn show(messages: &[Message]) {
                         block(Block::Text(format!("\n  {DIM}… the conversation before this was compacted to a summary{RESET}\n")));
                         continue;
                     }
+                    if let Some(text) = text.strip_prefix(cersei_agent::STEERING_NOTE) {
+                        block(Block::Steering(text.into()));
+                        continue;
+                    }
                     if std::mem::replace(&mut began, true) { end_turn(&mut calls, &mut todos); }
                     prompt(text);
                 }
@@ -64,7 +68,8 @@ pub fn show(messages: &[Message]) {
     transcript::todos(open);
 }
 
-fn prompt(text: &str) {
+/// A prompt of the user in its frame.
+pub fn prompt(text: &str) {
     let text = crate::output_view::safe_text(text.trim_end());
     let more = text.lines().count().saturating_sub(PROMPT_LINES);
     let mut shown: String = text.lines().take(PROMPT_LINES).collect::<Vec<_>>().join("\n");
