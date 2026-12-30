@@ -1,5 +1,7 @@
 # MyCLI
 
+[![Release](https://img.shields.io/github/v/release/x746b/mycli)](https://github.com/x746b/mycli/releases) [![Build](https://img.shields.io/github/actions/workflow/status/x746b/mycli/release-binaries.yml?label=build)](https://github.com/x746b/mycli/actions/workflows/release-binaries.yml) [![License](https://img.shields.io/github/license/x746b/mycli)](LICENSE) [![Rust](https://img.shields.io/badge/rust-1.85%2B-orange?logo=rust)](#get-started) [![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS-lightgrey)](https://github.com/x746b/mycli/releases/latest)
+
 A coding agent for your terminal, built for local models and made for a security lab.
 One native Rust binary for Linux and macOS. Cloud models work too.
 
@@ -83,4 +85,6 @@ MyCLI would not exist without it, and improvements made here were contributed ba
 Word prediction uses word counts from [Tatoeba](https://tatoeba.org) (CC BY 2.0 FR) and
 [OASST2](https://huggingface.co/datasets/OpenAssistant/oasst2) (Apache 2.0).
 
-MIT License
+## License
+
+[MIT](LICENSE). It contains work by others, see the [third-party notices](THIRD-PARTY-NOTICES.md).
