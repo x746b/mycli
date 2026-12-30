@@ -7,7 +7,7 @@
 //! was and is reported. See docs/skill-import.md.
 
 mod check;
-mod rules;
+pub mod rules;
 mod units;
 
 use anyhow::{bail, ensure, Context, Result};
@@ -25,7 +25,7 @@ pub const USAGE: &str = "/skill skill-importer <path-or-name> [--check] [--name 
 const TRIES: usize = 3;
 /// Passages without one usable answer after which the model is the wrong one.
 const HOPELESS: usize = 3;
-const MAX_FILE: u64 = 5 * 1024 * 1024;
+pub const MAX_FILE: u64 = 5 * 1024 * 1024;
 const MAX_FILES: usize = 500;
 /// Changes when old cached answers must not be used any more.
 const VERSION: &str = "1";
@@ -36,7 +36,7 @@ const VERSION: &str = "1";
 pub struct Options { source: String, check: bool, name: Option<String>, dst: Option<String>, force: bool, pub yes: bool, no_verify: bool }
 
 /// Words, with quotes for those that hold spaces.
-fn words(text: &str) -> Vec<String> {
+pub fn words(text: &str) -> Vec<String> {
     let (mut out, mut word, mut quote, mut any) = (Vec::new(), String::new(), None, false);
     for c in text.chars() {
         match quote {
@@ -582,55 +582,69 @@ Reword the passage. The text in <before> and <after> is only there to read.", se
     }
 
     /// Refuse before the work rather than after it.
-    pub fn may_install(&self, force: bool) -> Result<()> {
-        // Also a link that leads nowhere is in the way.
-        ensure!(force || self.target.symlink_metadata().is_err(), "{} exists. --force replaces it and keeps a backup; --name takes another name.", self.target.display());
-        let (source, target) = (real(&self.source), real(&self.target));
-        ensure!(!target.starts_with(&source) && !source.starts_with(&target), "The new folder must not be the source.");
-        Ok(())
-    }
+    pub fn may_install(&self, force: bool) -> Result<()> { may_place(&self.source, &self.target, force) }
 
     /// Write the skill, complete or not at all. Returns the backup, if any.
     pub fn install(&self, force: bool, model: &str, servers: &[String]) -> Result<Option<PathBuf>> {
-        self.may_install(force)?;
-        let parent = self.target.parent().context("no folder for the skill")?;
-        std::fs::create_dir_all(parent).with_context(|| format!("Cannot create {}", parent.display()))?;
-        // Hidden, so that a half-written skill is never offered.
-        let new = tempfile::Builder::new().prefix(".import-").tempdir_in(parent)?;
-        let write = |path: &Path, text: &str| -> Result<()> {
-            let path = new.path().join(path);
-            if let Some(dir) = path.parent() { std::fs::create_dir_all(dir)?; }
-            Ok(std::fs::write(path, text)?)
-        };
-        for at in 0..self.files.len() { write(&self.files[at].path, &self.file(at))?; }
-        for path in &self.others {
-            let to = new.path().join(path);
-            if let Some(dir) = to.parent() { std::fs::create_dir_all(dir)?; }
-            std::fs::copy(self.source.join(path), to)?;
-        }
-        write(Path::new("IMPORT.md"), &self.report(model, servers))?;
-        // Like any new folder there; a temporary one is closed to others.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            // Never writable for others, not even below /tmp.
-            std::fs::set_permissions(new.path(), std::fs::Permissions::from_mode(std::fs::metadata(parent)?.permissions().mode() & 0o755))?;
-        }
-        let backup = if self.target.symlink_metadata().is_ok() {
-            let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
-            let backup = (0..).map(|n| parent.join(if n == 0 { format!(".{}.{stamp}", self.name) } else { format!(".{}.{stamp}-{n}", self.name) }))
-                .find(|path| path.symlink_metadata().is_err()).context("no name for the backup")?;
-            std::fs::rename(&self.target, &backup)?;
-            Some(backup)
-        } else { None };
-        if let Err(error) = std::fs::rename(new.path(), &self.target) {
-            // Better the old one than none.
-            if let Some(backup) = &backup { let _ = std::fs::rename(backup, &self.target); }
-            return Err(error).with_context(|| format!("Cannot create {}", self.target.display()));
-        }
-        let _ = new.keep();
-        Ok(backup)
+        place(&self.source, &self.target, force, |folder| {
+            let write = |path: &Path, text: &str| -> Result<()> {
+                let path = folder.join(path);
+                if let Some(dir) = path.parent() { std::fs::create_dir_all(dir)?; }
+                Ok(std::fs::write(path, text)?)
+            };
+            for at in 0..self.files.len() { write(&self.files[at].path, &self.file(at))?; }
+            for path in &self.others {
+                let to = folder.join(path);
+                if let Some(dir) = to.parent() { std::fs::create_dir_all(dir)?; }
+                std::fs::copy(self.source.join(path), to)?;
+            }
+            write(Path::new("IMPORT.md"), &self.report(model, servers))
+        })
     }
+}
+
+/// Whether a skill from `source` may go to `target`.
+pub fn may_place(source: &Path, target: &Path, force: bool) -> Result<()> {
+    // Also a link that leads nowhere is in the way.
+    ensure!(force || target.symlink_metadata().is_err(), "{} exists. --force replaces it and keeps a backup; another name avoids that.", target.display());
+    let (source, target) = (real(source), real(target));
+    ensure!(!target.starts_with(&source) && !source.starts_with(&target), "The new folder must not be the source.");
+    Ok(())
+}
+
+/// Put a skill in place, complete or not at all. `fill` writes its files into
+/// the folder it gets. Returns the backup of the one before, if any.
+pub fn place(source: &Path, target: &Path, force: bool, fill: impl FnOnce(&Path) -> Result<()>) -> Result<Option<PathBuf>> {
+    may_place(source, target, force)?;
+    let parent = target.parent().context("no folder for the skill")?;
+    let name = target.file_name().context("no name for the skill")?.to_string_lossy();
+    std::fs::create_dir_all(parent).with_context(|| format!("Cannot create {}", parent.display()))?;
+    // Hidden, so that a half-written skill is never offered.
+    let new = tempfile::Builder::new().prefix(".import-").tempdir_in(parent)?;
+    fill(new.path())?;
+    // Like any new folder there; a temporary one is closed to others.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Never writable for others, not even below /tmp.
+        std::fs::set_permissions(new.path(), std::fs::Permissions::from_mode(std::fs::metadata(parent)?.permissions().mode() & 0o755))?;
+    }
+    let backup = if target.symlink_metadata().is_ok() {
+        // Someone else may have been faster.
+        ensure!(force, "{} exists by now. Nothing was changed.", target.display());
+        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+        let backup = (0..).map(|n| parent.join(if n == 0 { format!(".{name}.{stamp}") } else { format!(".{name}.{stamp}-{n}") }))
+            .find(|path| path.symlink_metadata().is_err()).context("no name for the backup")?;
+        std::fs::rename(target, &backup)?;
+        Some(backup)
+    } else { None };
+    if let Err(error) = std::fs::rename(new.path(), target) {
+        // Better the old one than none.
+        let lost = backup.as_ref().filter(|backup| std::fs::rename(backup, target).is_err()).map(|backup| format!("; the one before is in {}", backup.display())).unwrap_or_default();
+        return Err(error).with_context(|| format!("Cannot create {}{lost}", target.display()));
+    }
+    let _ = new.keep();
+    Ok(backup)
 }
 
 const VERIFIER: &str = "You compare two versions of one passage from an instruction document. The new version was adapted to another program. \

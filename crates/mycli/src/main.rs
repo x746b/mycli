@@ -7,6 +7,7 @@ mod audit;
 mod blocks;
 mod config;
 mod help;
+mod herdr;
 mod background;
 mod keys;
 mod latex;
@@ -15,6 +16,7 @@ mod links;
 mod markdown;
 mod output_view;
 mod partial;
+mod plugins;
 mod predict;
 mod prompts;
 mod reasoning_cache;
@@ -28,6 +30,7 @@ mod steer;
 mod suggest;
 mod status;
 mod skills;
+mod skill_check;
 mod skill_import;
 mod sessions;
 mod memory;
@@ -131,6 +134,14 @@ pub struct Cli {
     #[arg(long, value_name = "TARGET", num_args = 0..=1, default_missing_value = "")]
     pub open: Option<String>,
 
+    /// Check a folder with a skill: header, files, tools, leftovers and secrets
+    #[arg(long, value_name = "FOLDER")]
+    pub check_skill: Option<std::path::PathBuf>,
+
+    /// With --check-skill: the text the skill was made from; none of its secrets may be in the skill
+    #[arg(long, value_name = "FILE", requires = "check_skill")]
+    pub source: Vec<std::path::PathBuf>,
+
     /// Read a markdown file, rendered, and exit
     #[arg(long, value_name = "FILE")]
     pub view: Option<std::path::PathBuf>,
@@ -156,6 +167,11 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
+    // Before the config is read: inside the sandbox it is hidden.
+    if let Some(folder) = &cli.check_skill {
+        if let Some(dir) = &cli.directory { std::env::set_current_dir(dir)?; }
+        return skill_check::run(folder, &cli.source);
+    }
     sandbox::from_cli(cli.no_sandbox, &cli.allow)?;
     let mut cfg = config::load();
     config::apply_default_profile(&mut cli, &cfg);
@@ -200,6 +216,7 @@ async fn main() -> anyhow::Result<()> {
 
     audit::startup(&cfg, audit)?;
     let result = repl::run(cli, cfg).await;
+    herdr::release();
     background::MANAGER.shutdown(None).await;
     audit::finish();
     result

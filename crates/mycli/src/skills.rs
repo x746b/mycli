@@ -138,11 +138,16 @@ impl Skills {
     }
 
     pub fn expand(&self, name: &str, args: Option<&str>) -> Result<String> {
-        let skill = self
+        let mut skill = self
             .registry
             .read()
             .load(name, true)
             .map_err(anyhow::Error::msg)?;
+        let own = skill.meta.path.as_ref().is_some_and(|path| std::path::Path::new(path).starts_with(crate::plugins::dir().canonicalize().unwrap_or_else(|_| crate::plugins::dir())));
+        if own {
+            let exe = std::env::current_exe().map_or_else(|_| "mycli".into(), |path| path.display().to_string());
+            skill.content = skill.content.replace("${MYCLI}", &format!("'{}'", exe.replace('\'', "'\\''")));
+        }
         Ok(invocation(&skill, args))
     }
 

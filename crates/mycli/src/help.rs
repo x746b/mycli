@@ -104,6 +104,8 @@ pub const GROUPS: &[Group] = &[
             usages: &[
                 usage!("/skill", "Pick a skill to run"),
                 usage!("/skill <name> [args]", "Run a skill with optional arguments"),
+                usage!("/skill skill-creator [source]", "Turn this conversation, a document or an idea into a skill"),
+                usage!("/skill add <folder>", "Check a skill, show it and install it"),
                 usage!("/skill skill-importer <path>", "Bring a Claude Code skill over; --check only shows what would change"),
                 usage!("/skill list", "List available skills"),
                 usage!("/skill paths", "Show where skills are loaded from"),

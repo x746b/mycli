@@ -456,6 +456,9 @@ pub fn hint(output: &str) -> Option<&'static str> {
     if active().is_some_and(|p| !p.network) && OFFLINE.iter().any(|sign| output.contains(sign)) {
         return Some("\n[The network is off in this sandbox, whatever the error above says. If the command needs it, retry with unsandboxed=true and a reason; the user will be asked.]");
     }
+    if active().is_some() && (output.contains("server_not_running") || output.contains("no herdr server")) {
+        return Some("\n[herdr is running, but this sandbox hides it. Do not start another one. Retry the command with unsandboxed=true and a reason; the user will be asked.]");
+    }
     (active().is_some() && SIGNS.iter().any(|sign| output.contains(sign))).then_some(
         "\n[This may be the sandbox. If the command needs to run outside it, retry with unsandboxed=true and a reason; the user will be asked.]")
 }

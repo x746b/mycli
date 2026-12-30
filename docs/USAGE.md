@@ -229,6 +229,7 @@ mycli -p redteam -t full -m orcarouter_Qwen3.8-27B-Uncensored "cybersec prompt"
 | `--allow <dir>` | Let the model also write in a directory for this session (repeatable) |
 | `--setup-links` | Register clickable file links for this user, exit (see [Clickable file links](#clickable-file-links)) |
 | `--open <target>` | Open a file, directory or `mycli://` link with the `[open]` programs, exit |
+| `--check-skill <folder>` | Check a skill: header, files, tools, leftovers and secrets; `--source <file>` compares with the text it was made from |
 | `--view <file>` | Read a markdown file, rendered, in a pager |
 | `--version` | Print version and exit |
 
@@ -331,6 +332,24 @@ Recording needs `tshark` and permission to capture (on Kali the `wireshark` grou
 Wireshark's ChmodBPF package). Without it mycli only samples open connections and marks the
 report `INCOMPLETE`. HTTPS shows who, when and how much, not the content. A connection that was
 open before the audit may show an address instead of a name.
+
+### In herdr
+
+In a [herdr](https://herdr.dev) pane mycli appears in the sidebar by itself, there is nothing to set
+up. herdr shows whether it is working, idle, or waiting for an approval, and can notify you. After a
+restart of the herdr server the same session opens again in its pane (herdr 0.9.2 or later, `mycli`
+on the `PATH`).
+
+Other agents and scripts can wait for it with `herdr agent wait <pane>` and send it a prompt with
+`herdr pane run <pane> "<text>"`. `herdr agent prompt` is only for agents that herdr knows by itself.
+
+A session that comes back this way asks for approvals, also if it was started with `-y`, and is in the
+sandbox: nobody may be watching at that moment. mycli says nothing to herdr when it runs in tmux or
+below another program in the pane, and in single commands such as `mycli "a question"`.
+
+The model can use herdr when you ask for it, for example "tell the agent in the other pane that the
+tests pass". The sandbox hides herdr, so each such command asks for your approval, also after "don't
+ask again": whoever reaches herdr can type into every pane.
 
 ### Clickable file links
 
@@ -951,7 +970,10 @@ Your own skills live in `~/.config/mycli/skills/<name>/SKILL.md`, those of a pro
 `.config/mycli/skills/`; `skill_paths` in the config adds other folders. Hidden folders are
 skipped. The folders of Claude Code are not searched, because those skills need tools that
 mycli does not have. `/skill skill-importer <path-or-name>` makes a mycli version of one,
-passage by passage and checked by script: see [importing skills](skill-import.md). Nested commands and `SKILL.md` folders are supported. Internal names win,
+passage by passage and checked by script: see [importing skills](skill-import.md).
+
+`/skill skill-creator` turns the work of a conversation, a document or an idea into a skill, and
+`/skill add <folder>` checks and installs it: see [making skills](skill-creator.md). Nested commands and `SKILL.md` folders are supported. Internal names win,
 then project, user, and configured paths. Use `$ARGUMENTS` in templates; external
 skills also receive their base directory for references and scripts.
 

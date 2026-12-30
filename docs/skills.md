@@ -6,6 +6,7 @@
 - `/skill <name> [arguments]`: invoke directly, including aliases and case-insensitive names.
 - `/skill list`: list user-invocable skills with their source.
 - `/skill paths`: display the internal catalog and discovery roots.
+- `/skill add <folder>`: check a skill, show it and install it. See [making skills](skill-creator.md).
 - `/skill reload`: reload internal definitions, external metadata, and configured paths.
 - `mycli '/skill debug failing tests'`: invoke a named skill in a single-shot session.
 
@@ -54,7 +55,8 @@ Searches include nested directories up to eight levels and follow symlinks with 
 protection. Supporting Markdown beneath a `SKILL.md` folder is not listed separately.
 
 The standard root is `.config/mycli/skills`, in the project and for the user, where it honors
-`XDG_CONFIG_HOME`. Hidden folders are skipped. The folders of Claude Code (`.claude/skills`,
+`XDG_CONFIG_HOME`. Skills that come with mycli as plugins are in `.config/mycli/plugins` of the user
+and are searched last. Hidden folders are skipped. The folders of Claude Code (`.claude/skills`,
 `.claude/commands`, `.agents/skills`) were searched up to 3.3 and are not any more; bring a skill
 over with the [importer](skill-import.md), or add such a folder to `skill_paths`.
 

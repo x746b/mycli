@@ -65,11 +65,20 @@ class MockAPI(http.server.BaseHTTPRequestHandler):
         self.wfile.flush()
 
 
+HOME = tempfile.TemporaryDirectory(prefix="mycli-reasoning-home-", dir="/var/tmp")
+
+
+def own_home():
+    """Without the user's config, and without leaving sessions in their list."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("MYCLI_")}
+    return dict(env, HOME=HOME.name, XDG_CONFIG_HOME=os.path.join(HOME.name, "config"), NO_PROXY="127.0.0.2", no_proxy="127.0.0.2")
+
+
 def run(server, model, effort, mode="text"):
     global MODE
     MODE = mode
     REQUESTS.clear()
-    env = dict(os.environ, NO_PROXY="127.0.0.2", no_proxy="127.0.0.2")
+    env = own_home()
     result = subprocess.run([
         str(BINARY), "--cloud", "openai", "-m", model,
         "--base-url", f"http://127.0.0.2:{server.server_port}/v1",
@@ -124,7 +133,7 @@ def test_menu(server):
     global MODE
     MODE = "text"
     REQUESTS.clear()
-    env = dict(os.environ, NO_PROXY="127.0.0.2", no_proxy="127.0.0.2")
+    env = own_home()
     with tempfile.TemporaryDirectory(prefix="mycli-reasoning-menu-") as directory:
         socket = str(Path(directory) / "tmux.sock")
 

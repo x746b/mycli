@@ -19,6 +19,8 @@ One native Rust binary for Linux and macOS. Cloud models work too.
   tools that work side by side and send back a short report. [More](docs/USAGE.md#helper-agents)
 - **Talk to it while it works.** Ctrl+X sends a hint into the running work, Enter queues the
   next prompt, `/btw` asks how it is going. [More](docs/USAGE.md#while-the-model-works)
+- **Learns your routines.** `/skill skill-creator` turns work you just did into a skill, asks what is
+  open and checks it for leftovers such as passwords. [More](docs/skill-creator.md)
 - **Brings your Claude Code skills along.** The importer adapts them to mycli's tools, checks
   every change by script and shows you the diff. [More](docs/skill-import.md)
 - **Finishes your words** while you type and suggests your next prompt.
@@ -72,7 +74,8 @@ clickable paths in Konsole, iTerm2 or herdr.
 ## Documentation
 
 [Usage](docs/USAGE.md) · [All config options](config.example.toml) · [Sessions](docs/sessions.md) ·
-[Context](docs/context-management.md) · [Skills](docs/skills.md) · [Import skills](docs/skill-import.md) ·
+[Context](docs/context-management.md) · [Skills](docs/skills.md) · [Make skills](docs/skill-creator.md) ·
+[Import skills](docs/skill-import.md) ·
 [Background commands](docs/background-tasks.md) · [Benchmarks](bench/README.md) ·
 [Release notes](docs/releases/)
 

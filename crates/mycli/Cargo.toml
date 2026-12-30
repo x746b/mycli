@@ -1,6 +1,6 @@
 [package]
 name = "mycli"
-version = "3.4.0"
+version = "3.5.0"
 edition = "2021"
 license = "MIT"
 description = "Lightweight AI coding CLI — local-first (oMLX), cloud-ready (Kimi, DeepSeek)"
@@ -61,6 +61,7 @@ ctrlc = "3"
 fs2 = "0.4"
 tempfile = { workspace = true }
 regex = { workspace = true }
+aho-corasick = "1"
 walkdir = { workspace = true }
 flate2 = "1"
 sha2 = { workspace = true }

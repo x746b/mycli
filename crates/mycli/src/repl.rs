@@ -162,7 +162,11 @@ impl Questions {
         while keys::typing() && !turn_cancelled() { std::thread::sleep(std::time::Duration::from_millis(20)); }
         if turn_cancelled() { return PermissionDecision::Deny("Cancelled".into()); }
         PERMISSION_ACTIVE.store(true, Ordering::SeqCst);
-        let decision = permission_prompt(request, !escape);
+        let decision = {
+            // Over before the turn goes on, which reports its own state.
+            let _blocked = crate::herdr::blocked(&format!("{} waits for your approval", request.tool_name));
+            permission_prompt(request, !escape)
+        };
         PERMISSION_ACTIVE.store(false, Ordering::SeqCst);
         match decision {
             'y' => PermissionDecision::AllowOnce,
@@ -801,6 +805,8 @@ fn build_system_prompt(config: &Config, prompts: &crate::prompts::Prompts, model
         config.working_dir.display(),
     ));
 
+    if let Some(about) = crate::herdr::about(cersei_tools::sandbox::active().is_some()) { prompt.push_str(&about); }
+
     // Git info
     if let Ok(output) = std::process::Command::new("git")
         .args(["branch", "--show-current"])
@@ -1216,6 +1222,7 @@ fn quick_reasoning(config: &Config, model: &str) -> Reasoning {
 
 /// `/btw` while nothing else runs.
 async fn answer_aside(agent: &Agent, question: String, renderer: &mut Renderer, cancel: &CancellationToken, quick: &Reasoning) {
+    crate::herdr::working();
     let _live = crate::transcript::work();
     let _keys = keys::KeyWatcher::start(cancel.clone());
     let mut asides = Asides::new();
@@ -1244,6 +1251,7 @@ async fn import_skill(agent: &Agent, model: &str, config: &Config, skills: &mut 
     let instructions = skills.registry.read().load(NAME, true).map_err(anyhow::Error::msg)?.content;
     renderer.notice(&format!("{} → {} · {} passages for {model}. Esc stops; what is done is kept.", import.name(), import.target().display(), import.open()));
     {
+        crate::herdr::working();
         let _live = crate::transcript::work();
         let _keys = keys::KeyWatcher::start(cancel.clone());
         let mut cache = Cache::open(folder.join(".skill-import").join(format!("{}.json", import.name())), model);
@@ -1258,18 +1266,84 @@ async fn import_skill(agent: &Agent, model: &str, config: &Config, skills: &mut 
         }
     }
     eprintln!("\n{}\n{}", import.diff(), import.summary(&servers));
-    let yes = options.yes || confirm.is_some_and(|confirm| confirm());
+    let yes = options.yes || {
+        let _blocked = crate::herdr::blocked("The import is ready: install it?");
+        confirm.is_some_and(|confirm| confirm())
+    };
     if !yes {
         renderer.notice("Not installed. The answers are kept: the same command shows this again at once; --yes installs without asking.");
         return Ok(());
     }
     let backup = import.install(options.force(), model, &servers)?;
     skills.reload(config)?;
+    // The folder may be new, and the sandbox shows only what was there before.
+    crate::sandbox::apply(config)?;
     let found = skills.registry.read().skills.iter().find(|skill| skill.name.eq_ignore_ascii_case(import.name())).and_then(|skill| skill.path.clone());
     let there = found.is_some_and(|path| std::path::Path::new(&path).parent() == import.target().canonicalize().ok().as_deref());
     renderer.notice(&format!("Installed {}. Details: IMPORT.md in that folder. {}", import.target().display(), if there { format!("Start it with /skill {}", import.name()) }
         else { "It is not offered yet: add its folder to skill_paths, or another skill has the same name (/skill paths).".into() }));
     if let Some(backup) = backup { renderer.notice(&format!("The one before is in {}", backup.display())); }
+    Ok(())
+}
+
+/// All text of a conversation: what was written, what commands were given, and
+/// what came back.
+fn everything_said(messages: &[cersei_types::Message]) -> String {
+    use cersei_types::{ContentBlock, ToolResultContent};
+    fn strings(value: &serde_json::Value, out: &mut String) {
+        match value {
+            serde_json::Value::String(text) => { out.push_str(text); out.push('\n'); }
+            serde_json::Value::Array(values) => values.iter().for_each(|value| strings(value, out)),
+            // With the name: `password` is what tells what the value is.
+            serde_json::Value::Object(fields) => for (name, value) in fields {
+                out.push_str(&format!("{name}: "));
+                strings(value, out);
+            },
+            _ => {}
+        }
+    }
+    fn block(content: ContentBlock, out: &mut String) {
+        match content {
+            ContentBlock::Text { text } | ContentBlock::ToolResult { content: ToolResultContent::Text(text), .. } => { out.push_str(&text); out.push('\n'); }
+            ContentBlock::ToolResult { content: ToolResultContent::Blocks(blocks), .. } => blocks.into_iter().for_each(|content| block(content, out)),
+            ContentBlock::ToolUse { input, .. } => strings(&input, out),
+            _ => {}
+        }
+    }
+    let mut out = String::new();
+    for message in messages { for content in message.content_blocks() { block(content, &mut out); } }
+    out
+}
+
+/// `/skill add <folder>`: check it, show it, ask, install it.
+///
+/// `said` is the conversation: no secret of it may be in the skill.
+fn add_skill(config: &Config, skills: &mut crate::skills::Skills, args: &str, said: &str, renderer: &mut Renderer, confirm: Option<&mut dyn FnMut() -> bool>) -> anyhow::Result<()> {
+    const USAGE: &str = "Usage: /skill add <folder> [--check] [--force] [--yes]";
+    let (options, folders): (Vec<_>, Vec<_>) = crate::skill_import::words(args).into_iter().partition(|word| word.starts_with("--"));
+    if let Some(other) = options.iter().find(|o| !["--check", "--force", "--yes"].contains(&o.as_str())) { anyhow::bail!("Unknown option {other}. {USAGE}"); }
+    let [folder] = &folders[..] else { anyhow::bail!(USAGE) };
+    let has = |name: &str| options.iter().any(|option| option == name);
+    let folder = match folder.strip_prefix("~/") { Some(rest) => dirs::home_dir().unwrap_or_default().join(rest), None => config.working_dir.join(folder) };
+    let mut skill = crate::skill_check::Skill::read(&folder)?;
+    skill.compare(said);
+    if has("--check") { eprintln!("{}", skill.findings_text()); return Ok(()); }
+    anyhow::ensure!(skill.usable, "{}\nNot installed: mycli could not load it.", skill.findings_text());
+    let internal = skills.registry.read().skills.iter().any(|other| other.bundled && std::iter::once(&other.name).chain(&other.aliases).any(|name| name.eq_ignore_ascii_case(&skill.name)));
+    anyhow::ensure!(!internal, "mycli has an internal skill named {}. Give this one another name.", skill.name);
+    let target = config::global_config_dir().join("skills").join(&skill.name);
+    crate::skill_import::may_place(&folder, &target, has("--force"))?;
+    eprintln!("\n{}{}", skill.preview(&target), skill.findings_text());
+    let errors = skill.errors().count();
+    if has("--yes") { anyhow::ensure!(errors == 0, "Not installed: --yes installs only a skill without errors."); }
+    else if !confirm.is_some_and(|confirm| confirm()) { renderer.notice("Not installed. In a single command, --yes installs a skill without errors."); return Ok(()); }
+    let backup = skill.install(&target, has("--force"))?;
+    skills.reload(config)?;
+    // The folder may be new, and the sandbox shows only what was there before.
+    if cersei_tools::sandbox::active().is_some() { crate::sandbox::apply(config)?; }
+    renderer.notice(&format!("Installed {}. Start it with /skill {}", target.display(), skill.name));
+    if let Some(backup) = backup { renderer.notice(&format!("The one before is in {}", backup.display())); }
+    for missing in skills.missing(&skill.name, config) { renderer.notice(&format!("{YELLOW}{} needs {missing}{RESET}", skill.name)); }
     Ok(())
 }
 
@@ -1282,6 +1356,7 @@ async fn run_prompt(
     quick: &Reasoning,
     cancel: &CancellationToken,
 ) -> anyhow::Result<bool> {
+    crate::herdr::working();
     let (questions, mut asked) = tokio::sync::mpsc::unbounded_channel();
     // Dropped after the keyboard is released, so no key is lost in between.
     let _open = crate::steer::open(agent.inbox(), questions);
@@ -2239,6 +2314,7 @@ pub async fn run(cli: Cli, config: Config) -> anyhow::Result<()> {
             if let Some(prev) = *last {
                 if now.duration_since(prev).as_millis() < 500 {
                     eprintln!("\nForce exit.");
+                    crate::herdr::release();
                     crate::background::MANAGER.emergency_shutdown();
                     std::process::exit(130);
                 }
@@ -2252,6 +2328,7 @@ pub async fn run(cli: Cli, config: Config) -> anyhow::Result<()> {
                 eprintln!("\n  Cancelling... (Ctrl+C again to force exit)");
             } else {
                 eprintln!("\nGoodbye.");
+                crate::herdr::release();
                 crate::background::MANAGER.emergency_shutdown();
                 std::process::exit(0);
             }
@@ -2267,6 +2344,10 @@ pub async fn run(cli: Cli, config: Config) -> anyhow::Result<()> {
         Some(journal)
     } else { None };
     let mut prompts = crate::prompts::Prompts::startup();
+    match crate::plugins::unpack(&crate::plugins::dir()) {
+        Ok(kept) => for file in kept { eprintln!("  {DIM}plugins/{file}: your version is kept; delete it to get the one of this mycli{RESET}"); },
+        Err(error) => eprintln!("  {YELLOW}plugins: {error:#}{RESET}"),
+    }
     let mut skills = crate::skills::Skills::startup(&config);
     // These local commands need neither a provider connection nor a new session.
     match cli.prompt.as_deref().map(str::trim) {
@@ -2289,6 +2370,10 @@ pub async fn run(cli: Cli, config: Config) -> anyhow::Result<()> {
             return Ok(());
         }
         Some("/skill paths" | "/skill path") => { println!("{}", skills.path_info()); return Ok(()); }
+        Some(prompt) if prompt.split_whitespace().take(2).eq(["/skill", "add"]) => {
+            let folder = prompt.trim_start_matches("/skill").trim_start().trim_start_matches("add");
+            return add_skill(&config, &mut skills, folder, "", &mut Renderer::new(), None);
+        }
         _ => {}
     }
     if std::env::var_os("MYCLI_BENCH_DISABLE_SKILLS").as_deref() == Some(std::ffi::OsStr::new("1")) {
@@ -2430,6 +2515,7 @@ pub async fn run(cli: Cli, config: Config) -> anyhow::Result<()> {
 
     // Empty unless a session is resumed.
     crate::replay::show(&agent.messages());
+    crate::herdr::start(&session.snapshot().metadata.id);
 
     // Commands chosen in /settings, run as if they had been typed.
     let mut queued = std::collections::VecDeque::<String>::new();
@@ -2447,6 +2533,7 @@ pub async fn run(cli: Cli, config: Config) -> anyhow::Result<()> {
         if let Some(report) = crate::audit::take_finished() { eprint!("{report}"); }
         // Queued while something other than a turn ran, such as /compact.
         waiting.extend(crate::steer::take());
+        crate::herdr::session(&session.snapshot().metadata.id);
         let command = queued.pop_front();
         let sent = if command.is_none() { waiting.pop_front() } else { None };
         // Anything typed while the model was working was consumed by the key
@@ -2457,11 +2544,14 @@ pub async fn run(cli: Cli, config: Config) -> anyhow::Result<()> {
             eprintln!("  {DIM}{command}{RESET}");
             Ok(command)
         } else if let Some(prompt) = sent {
+            // A command may ask something, or be done at once.
+            if prompt.starts_with('/') { crate::herdr::idle(&session.snapshot().metadata.id); }
             crate::replay::prompt(&prompt);
             let _ = editor.add_history_entry(prompt.as_str());
             crate::predict::learn(&prompt);
             Ok(prompt)
         } else {
+            crate::herdr::idle(&session.snapshot().metadata.id);
             read_line(&mut editor, &prompt_line(), &pending, true)
         };
         if !from_menu { prompt_close(); crate::suggest::cancel(); }
@@ -2498,7 +2588,7 @@ pub async fn run(cli: Cli, config: Config) -> anyhow::Result<()> {
                 let available = skills.registry.read().list(true);
                 if available.is_empty() { renderer.notice("No user-invocable skills found. Use /skill paths."); continue; }
                 let labels: Vec<String> = available.iter().map(|s| format!("{} [{}] — {}", s.name,
-                    if s.bundled { "internal".into() } else { s.path.clone().unwrap_or_else(|| "external".into()) }, s.description)).collect();
+                    if s.bundled { "internal".into() } else if s.path.as_ref().is_some_and(|path| path.contains("/mycli/plugins/")) { "plugin".into() } else { s.path.clone().unwrap_or_else(|| "external".into()) }, s.description)).collect();
                 let Some(selected) = interactive_picker(&labels, "", "Select skill (Enter runs, Esc cancels)") else { continue; };
                 let index = labels.iter().position(|label| *label == selected).unwrap();
                 let arguments = if let Some(hint) = &available[index].argument_hint {
@@ -2512,6 +2602,12 @@ pub async fn run(cli: Cli, config: Config) -> anyhow::Result<()> {
                 let (name, rest) = args.split_once(char::is_whitespace).unwrap_or((args, ""));
                 (name.to_string(), rest.trim().to_string())
             };
+            if name == "add" {
+                let mut confirm = || matches!(read_line(&mut editor, "Install this skill? [y/N] ", "", false).as_deref().map(str::trim), Ok("y" | "Y" | "yes"));
+                let said = everything_said(&agent.messages());
+                if let Err(error) = add_skill(&config, &mut skills, &arguments, &said, &mut renderer, Some(&mut confirm)) { renderer.error(&format!("{error:#}")); }
+                continue;
+            }
             if skills.is_importer(&name) {
                 let cancel = arm_turn_cancel();
                 running.store(true, Ordering::Relaxed);
@@ -2789,6 +2885,7 @@ pub async fn run(cli: Cli, config: Config) -> anyhow::Result<()> {
                     running.store(true, Ordering::Relaxed);
                     renderer.notice("Compacting older context… Esc or Ctrl+C cancels; original history is retained on failure.");
                     let result = {
+                        crate::herdr::working();
                         let _live = crate::transcript::work();
                         let _keys = keys::KeyWatcher::start(token);
                         agent.compact((!focus.is_empty()).then_some(focus.as_str())).await
@@ -3017,6 +3114,14 @@ mod balance_tests {
         std::env::remove_var("MYCLI_BENCH_DISABLE_SKILLS");
         assert!(names.iter().any(|name| name == "WebFetch"));
         assert!(!names.iter().any(|name| name == "Skill"));
+    }
+
+    #[test]
+    fn commands_and_results_belong_to_what_was_said() {
+        use cersei_types::{ContentBlock, Message, ToolResultContent};
+        let said = everything_said(&[Message::user("hello"), Message::assistant_blocks(vec![ContentBlock::ToolUse { id: "1".into(), name: "Bash".into(), input: serde_json::json!({"command": "login one", "more": [{"x": "two"}]}) }]),
+            Message::user_blocks(vec![ContentBlock::ToolResult { tool_use_id: "1".into(), is_error: None, content: ToolResultContent::Blocks(vec![ContentBlock::Text { text: "three".into() }]) }])]);
+        for word in ["hello", "command: login one", "x: two", "three"] { assert!(said.contains(word), "{word}: {said}"); }
     }
 
     #[test]

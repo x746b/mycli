@@ -128,7 +128,7 @@ skill_paths=["extra"]
             extra = root / "extra/unrelated-folder"
             extra.mkdir(parents=True)
             (extra / "SKILL.md").write_text('---\nname: "external"\ndescription: >\n  External test\nargument-hint: "<text>"\n---\nExternal $ARGUMENTS; base=${CLAUDE_SKILL_DIR}')
-            env = {key: value for key, value in os.environ.items() if not key.startswith("MYCLI_")}
+            env = {key: value for key, value in os.environ.items() if not key.startswith(("MYCLI_", "HERDR_"))}
             # These sessions run in their own home directory, which the sandbox refuses.
             with open(config / "config.toml", "a") as file: file.write("\n[sandbox]\nenabled = false\n")
             env.update(HOME=str(home), XDG_CONFIG_HOME=str(root / "xdg"), NO_PROXY="127.0.0.1", no_proxy="127.0.0.1", PYTHONDONTWRITEBYTECODE="1")

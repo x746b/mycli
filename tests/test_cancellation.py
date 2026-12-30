@@ -50,7 +50,8 @@ def main():
     server.disconnected = threading.Event()
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
-        with tempfile.TemporaryDirectory(prefix="mycli-cancel-test-") as directory:
+        # Not below the project: the sandbox refuses a project that holds the home.
+        with tempfile.TemporaryDirectory(prefix="mycli-cancel-test-") as directory, tempfile.TemporaryDirectory(prefix="mycli-cancel-home-", dir="/var/tmp") as home:
             config = Path(directory) / ".mycli/config.toml"
             config.parent.mkdir()
             config.write_text(f'''
@@ -68,7 +69,8 @@ tool_tier = "simple"
                 proc = subprocess.Popen(
                     [str(BINARY), "--local", "cancellation_test", "Wait for interruption."],
                     cwd=directory,
-                    env=dict(os.environ, NO_PROXY="127.0.0.2", no_proxy="127.0.0.2"),
+                    # Its own home, or every run leaves sessions in the user's list.
+                    env=dict({k: v for k, v in os.environ.items() if not k.startswith("MYCLI_")}, HOME=home, XDG_CONFIG_HOME=os.path.join(home, "config"), NO_PROXY="127.0.0.2", no_proxy="127.0.0.2"),
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                 )
                 try:

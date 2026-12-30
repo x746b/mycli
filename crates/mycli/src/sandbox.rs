@@ -56,6 +56,8 @@ fn limits(config: &Config, home: &Path, session_write: &[PathBuf]) -> Limits {
     // Programs on PATH should run, but `PATH=$HOME` must not reveal everything.
     limits.read.extend(std::env::var_os("PATH").iter().flat_map(std::env::split_paths)
         .filter(|dir| dir.starts_with(home) && dir != home));
+    // The model may run `mycli --check-skill`.
+    limits.read.extend(std::env::current_exe().ok().filter(|exe| exe.starts_with(home)));
     for dir in crate::skills::search_dirs(config) {
         // Skills are often links to a checkout elsewhere.
         limits.read.extend(std::fs::read_dir(&dir).into_iter().flatten().flatten()

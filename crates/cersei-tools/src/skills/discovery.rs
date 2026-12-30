@@ -20,14 +20,21 @@ pub fn discover_with_bundled(
         seen.extend(meta.aliases.iter().map(|a| a.to_lowercase()));
         skills.push(meta);
     }
+    let own = skills.len();
+    let mut plugins = Vec::new();
     for dir in build_search_dirs(project_root, extra_paths) {
+        let before = skills.len();
         scan(&dir, &mut skills, &mut seen);
+        if dir.ends_with("mycli/plugins") { plugins = skills.split_off(before); }
     }
+    // Searched last, so that the user's win, but listed with the internal ones.
+    skills.splice(own..own, plugins);
     skills
 }
 
 pub fn build_search_dirs(project_root: Option<&Path>, extra_paths: &[PathBuf]) -> Vec<PathBuf> {
     let mut paths = Vec::new();
+    let mut plugins = None;
     if let Some(root) = project_root {
         paths.push(root.join(".config/mycli/skills"));
     }
@@ -37,8 +44,11 @@ pub fn build_search_dirs(project_root: Option<&Path>, extra_paths: &[PathBuf]) -
             .filter(|p| p.is_absolute())
             .unwrap_or_else(|| home.join(".config"));
         paths.push(config.join("mycli/skills"));
+        plugins = Some(config.join("mycli/plugins"));
     }
     paths.extend_from_slice(extra_paths);
+    // mycli's own, last: a skill of the user with the same name wins.
+    paths.extend(plugins);
     let mut seen = HashSet::new();
     paths.retain(|p| seen.insert(p.clone()));
     paths
