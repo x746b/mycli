@@ -3,7 +3,9 @@
 A coding agent for your terminal, built for local models and made for a security lab.
 One native Rust binary for Linux and macOS. Cloud models work too.
 
-<img src="docs/images/mycli.png" width="640" alt="MyCLI showing /help, all commands by topic">
+<p align="center">
+  <img src="docs/images/mycli.png" width="760" alt="MyCLI showing /help, all commands by topic">
+</p>
 
 ## What makes it different
 
@@ -11,8 +13,8 @@ One native Rust binary for Linux and macOS. Cloud models work too.
 
 - **Watch it work.** Code, tables and files appear as the model writes them. Thinking scrolls
   by, then folds to one line. [More](docs/USAGE.md#live-output)
-- **Helper agents** take on big searches in a context of their own and come back with a short
-  report. [More](docs/USAGE.md#helper-agents)
+- **Helper agents** take routine work off the main thread: subagents with a small, fixed set of
+  tools that work side by side and send back a short report. [More](docs/USAGE.md#helper-agents)
 - **Talk to it while it works.** Ctrl+X sends a hint into the running work, Enter queues the
   next prompt, `/btw` asks how it is going. [More](docs/USAGE.md#while-the-model-works)
 - **Brings your Claude Code skills along.** The importer adapts them to mycli's tools, checks

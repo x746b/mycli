@@ -674,9 +674,9 @@ never asks. Change it in `/settings` or with `/set suggestions auto|on|off`.
 
 ![Two helper agents at work, each with its latest steps](images/helpers.png)
 
-For a job that means reading a lot, such as a search through many files, the model can
-start a helper agent. The helper works in a context of its own and returns a short
-report, so the main conversation stays small:
+For routine work that would fill the main conversation, such as searching many files,
+running tests or checking a scan, the model can start a helper agent. The helper works in
+a context of its own and returns a short report, so the main conversation stays small:
 
 ```
   ◆ Agent  find all SQL queries in src/  running · 14s · 3 steps
