@@ -342,7 +342,8 @@ pub fn tool_summary(name: &str, input: &serde_json::Value, max: usize) -> String
         "WebFetch" | "web_fetch" => str_field(input, "url"),
         "Agent" => str_field(input, "description"),
         "BackgroundList" => String::new(),
-        "BackgroundOutput" | "BackgroundStop" => format!("job {}", str_field(input, "id").chars().take(8).collect::<String>()),
+        "BackgroundWait" if !str_field(input, "pattern").is_empty() => format!("job {} · {}", str_field(input, "id").chars().take(8).collect::<String>(), str_field(input, "pattern")),
+        "BackgroundOutput" | "BackgroundStop" | "BackgroundWait" => format!("job {}", str_field(input, "id").chars().take(8).collect::<String>()),
         "TodoWrite" => format!("{} items", input.get("todos").and_then(|t| t.as_array()).map_or(0, Vec::len)),
         _ => serde_json::to_string(input).unwrap_or_default(),
     };

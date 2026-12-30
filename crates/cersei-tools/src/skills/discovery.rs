@@ -28,10 +28,8 @@ pub fn discover_with_bundled(
 
 pub fn build_search_dirs(project_root: Option<&Path>, extra_paths: &[PathBuf]) -> Vec<PathBuf> {
     let mut paths = Vec::new();
-    let standard = [".claude/commands", ".claude/skills", ".agents/skills"];
     if let Some(root) = project_root {
         paths.push(root.join(".config/mycli/skills"));
-        paths.extend(standard.iter().map(|p| root.join(p)));
     }
     if let Some(home) = dirs::home_dir() {
         let config = std::env::var_os("XDG_CONFIG_HOME")
@@ -39,12 +37,20 @@ pub fn build_search_dirs(project_root: Option<&Path>, extra_paths: &[PathBuf]) -
             .filter(|p| p.is_absolute())
             .unwrap_or_else(|| home.join(".config"));
         paths.push(config.join("mycli/skills"));
-        paths.extend(standard.iter().map(|p| home.join(p)));
     }
     paths.extend_from_slice(extra_paths);
     let mut seen = HashSet::new();
     paths.retain(|p| seen.insert(p.clone()));
     paths
+}
+
+/// Where Claude Code and similar tools keep skills. Those are written for other
+/// tools, so they are not offered; the importer looks here for a name.
+pub fn foreign_dirs(project_root: Option<&Path>) -> Vec<PathBuf> {
+    let home = dirs::home_dir();
+    project_root.into_iter().chain(home.as_deref())
+        .flat_map(|root| [".claude/skills", ".claude/commands", ".agents/skills"].map(|dir| root.join(dir)))
+        .collect()
 }
 
 fn scan(dir: &Path, skills: &mut Vec<SkillMeta>, seen: &mut HashSet<String>) {
@@ -53,6 +59,8 @@ fn scan(dir: &Path, skills: &mut Vec<SkillMeta>, seen: &mut HashSet<String>) {
         .follow_links(true)
         .max_depth(8)
         .into_iter()
+        // Hidden folders hold deleted and unfinished things.
+        .filter_entry(|e| e.depth() == 0 || !e.file_name().to_string_lossy().starts_with('.'))
         .filter_map(Result::ok)
         .filter(|e| e.file_type().is_file())
         .map(|e| e.into_path())
@@ -226,7 +234,7 @@ mod tests {
     #[test]
     fn test_discover_claude_code_format() {
         let tmp = tempfile::tempdir().unwrap();
-        let cmd_dir = tmp.path().join(".claude/commands");
+        let cmd_dir = tmp.path().join(".config/mycli/skills");
         fs::create_dir_all(&cmd_dir).unwrap();
         fs::write(
             cmd_dir.join("my-skill.md"),
@@ -244,7 +252,7 @@ mod tests {
     #[test]
     fn test_discover_opencode_format() {
         let tmp = tempfile::tempdir().unwrap();
-        let skill_dir = tmp.path().join(".claude/skills/my-oc-skill");
+        let skill_dir = tmp.path().join(".config/mycli/skills/my-oc-skill");
         fs::create_dir_all(&skill_dir).unwrap();
         fs::write(
             skill_dir.join("SKILL.md"),
@@ -261,7 +269,7 @@ mod tests {
     #[test]
     fn test_bundled_takes_precedence() {
         let tmp = tempfile::tempdir().unwrap();
-        let cmd_dir = tmp.path().join(".claude/commands");
+        let cmd_dir = tmp.path().join(".config/mycli/skills");
         fs::create_dir_all(&cmd_dir).unwrap();
         // Create a disk skill with same name as bundled
         fs::write(cmd_dir.join("simplify.md"), "# Overridden simplify").unwrap();
@@ -283,7 +291,7 @@ mod tests {
     #[test]
     fn test_load_disk_skill() {
         let tmp = tempfile::tempdir().unwrap();
-        let cmd_dir = tmp.path().join(".claude/commands");
+        let cmd_dir = tmp.path().join(".config/mycli/skills");
         fs::create_dir_all(&cmd_dir).unwrap();
         fs::write(
             cmd_dir.join("deploy.md"),
@@ -309,22 +317,15 @@ mod tests {
     }
 
     #[test]
-    fn test_real_claude_commands() {
-        // Check if the user's actual ~/.claude/commands/ has skills
-        let home_cmds = dirs::home_dir().map(|h| h.join(".claude/commands"));
-        if let Some(dir) = home_cmds {
-            if dir.exists() {
-                let skills = discover_all(None, &[]);
-                let disk_skills: Vec<_> = skills.iter().filter(|s| !s.bundled).collect();
-                println!(
-                    "Found {} disk skills from ~/.claude/commands/",
-                    disk_skills.len()
-                );
-                for s in &disk_skills {
-                    println!("  {} — {} ({:?})", s.name, s.description, s.format);
-                }
-            }
+    fn other_tools_and_hidden_folders_are_not_searched() {
+        let tmp = tempfile::tempdir().unwrap();
+        for dir in [".claude/skills/theirs", ".agents/skills/theirs", ".config/mycli/skills/.old/gone", ".config/mycli/skills/ours"] {
+            fs::create_dir_all(tmp.path().join(dir)).unwrap();
+            fs::write(tmp.path().join(dir).join("SKILL.md"), "Do it").unwrap();
         }
+        let names: Vec<_> = discover_with_bundled(Some(tmp.path()), &[], &[]).into_iter()
+            .filter(|s| s.path.as_ref().unwrap().starts_with(&*tmp.path().canonicalize().unwrap().to_string_lossy())).map(|s| s.name).collect();
+        assert_eq!(names, ["ours"]);
     }
 
     #[test]

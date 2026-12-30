@@ -1,6 +1,7 @@
 # MyCLI 3.4.0: own skills, and a way to bring Claude Code skills over
 
-Status: proposal, not started. Needs the user's decisions below.
+Status: decided with the user on 2026-12-30. Built; what the importer
+does in the end is in skill-import.md, which differs from this plan where reviews found better ways.
 
 ## The problem
 
@@ -17,54 +18,65 @@ written for Claude Code's tools. Measured on the user's skills in /opt/htb-mcp (
 So most skills need a light edit, and four need a real rewrite. The picker also lists
 deleted skills from `~/.claude/skills/.trash`.
 
-## Proposal
+## Decisions
 
-**1. Own folder.** Skills come from `skills-internal.toml`, `~/.config/mycli/skills/` and a
-project's `.config/mycli/skills/`. `.claude/commands`, `.claude/skills` and `.agents/skills`
-are no longer searched. `skill_paths` stays, so anyone can add a folder back. Hidden
-folders are skipped everywhere.
+- **Own folder.** Skills come from `skills-internal.toml`, `~/.config/mycli/skills/` and a
+  project's `.config/mycli/skills/`. The folders of Claude Code are not searched any more.
+  `skill_paths` can add any folder. Hidden folders are skipped.
+- **BackgroundWait** (medium and full tools) replaces Claude Code's Monitor: it returns when a
+  job prints a line that matches, or ends. Each call goes on after the lines of the last one.
+  It returns early when the user sends a message with Ctrl+X.
+- **Translation by the model that is active**, normally a large local one. mycli never
+  switches to a cloud model by itself. OpenAI models are a poor choice for security skills,
+  since they may refuse.
 
-**2. `/skill import [name]`** lists the Claude Code skills found in the old places and
-translates one, in three steps:
+## The importer
 
-1. *Check, by script.* Copies the skill to a new folder and lists what does not fit, with
-   file and line: unknown tools, MCP servers that are not configured, workers, `.claude/`
-   paths, other skills it calls, and its size against the model's context window.
-2. *Rewrite, by the model.* A new internal skill, `translate-skill`, gets that list, a table
-   of equivalents and the tools of the current tier. It works file by file and changes only
-   what the list names. The original is never touched.
-3. *Check again, by script.* What is left is shown. The user sees the diff and accepts it;
-   only then is the skill installed.
+    /skill skill-importer <path-or-name> [--check] [--name N] [--dst DIR] [--force] [--yes] [--no-verify]
 
-`/skill check <name>` runs step 1 alone, also for skills written by hand.
+mycli runs the import and the model answers small questions; not the other way round. A skill is
+a set of instructions, so a model with tools might follow it instead of translating it. In 1 to
+5 % of the lines something is specific to Claude Code; only those are touched.
 
-**3. Equivalents**
+1. **Read.** SKILL.md and the Markdown files it refers to, directly or indirectly, are
+   translated. All other files are copied as they are. Links that leave the skill are not
+   followed.
+2. **Fix by script.** `mcp__server__tool` becomes `tool`; the skill's own folder becomes the new
+   one; `/other_skill` becomes `/skill other_skill`.
+3. **Find.** A table of rules (pattern, meaning in mycli) marks what is left: Monitor,
+   ToolSearch, SendMessage, workers, run_in_background, AskUserQuestion and so on. Text is cut
+   into the smallest units that stand alone: a list item, a paragraph, a table row, a code fence.
+4. **Ask,** one unit per request, in a fresh context, without tools or history. The request has
+   the system text of the `skill-importer` skill (the user can edit it), the rules that match,
+   the tools of mycli, the text around the unit marked as read-only, the unit, and a list of what
+   must stay. The answer has a fixed form: `<translated>`, optionally `<dropped>` with one
+   reason per item, or `<unchanged>` with a reason.
+5. **Check by script.** Rejected, with the reason sent back, up to three tries:
+   - a command, path, address, number, option or placeholder is missing and not in `<dropped>`
+   - code, a path, an address or an option that is in neither the skill nor the rules
+   - a tool that mycli does not have, or a Claude Code construct that is still there
+   - fewer "never", "must", "only", "not" than before
+   - another list marker, heading level, number of table columns or code fences
+   - much longer or shorter
+6. **Second opinion.** A separate request sees both versions and the rules and says SAME or
+   DIFFERENT with the difference. DIFFERENT counts as rejected.
+7. **Give up honestly.** After three tries the original text stays and the place is listed. When
+   the first three units bring no usable answer, the import stops: wrong model.
+8. **Show and ask.** Summary and diff, then `Install? [y/N]`. Nothing is written to the skills
+   folder before that. An existing skill needs `--force` and is kept as a hidden backup.
 
-| Claude Code | mycli |
-|---|---|
-| Agent/Task with a named worker | `Agent`: 20 steps, Read/Write/Bash, no memory of the conversation, so the job text must hold everything |
-| Bash `run_in_background`, TaskOutput, TaskStop | BackgroundStart, BackgroundOutput, BackgroundStop |
-| Monitor (wakes the model on an event) | nothing today, see decision 2 |
-| ToolSearch | drop it: MCP tools are loaded from the start, with full tools only |
-| `mcp__server__tool` | the tool's own name |
-| TaskCreate/TaskUpdate | TodoWrite |
-| SendMessage to a worker | not possible; start a new helper with the result |
-| AskUserQuestion | ask in the text and end the turn |
+Accepted units are cached by content, rules, instructions and model, so an import that was
+interrupted, or a skill that changed later, asks only about what is new.
 
-A skill can state what it needs in its header (`requires: tier, mcp servers, persona`).
-mycli then says before the start what is missing instead of failing half way.
+The new SKILL.md says in its header what it needs (`requires-tier`, `requires-mcp`), and mycli
+says so before the skill starts. `IMPORT.md` next to it lists source, model, what was dropped and
+why, and the places to look at.
 
-## Decisions for the user
+## Not in 3.4.0
 
-1. **Old folders:** no longer searched at all (proposed), or kept behind a setting?
-2. **Waiting for events:** the blue and red lanes live from Monitor. Proposed: a small
-   `BackgroundWait` tool that returns when a job ends or prints a line that matches a
-   pattern, or after a time limit. Without it, translated skills must poll.
-3. **Who translates:** the current model (proposed; a cloud model can be chosen with
-   `/cloud` first), or always a cloud model? htb_win_new is about 40k tokens, a lot of careful
-   editing for a 35B model.
+`htb_win_new` and `htb_linux_new` steer up to six workers that report back during the work.
+mycli's helpers do one job and return one report. That needs another workflow, not other words.
 
-## Order
+## Trial
 
-Own folder and `/skill check`, then BackgroundWait, then import. Trial with sherlock
-(light), chall_web (MCP) and htb_win_blue (heavy).
+sherlock (light), chall_web (MCP), htb_win_blue (heavy), with the user's large local model.

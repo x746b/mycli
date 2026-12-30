@@ -776,7 +776,7 @@ fn build_system_prompt(config: &Config, prompts: &crate::prompts::Prompts, model
         prompt.push_str("\n- Agent: hand a self-contained job to a helper with its own context, when it means reading a lot of which you need only the conclusion. It knows nothing of this conversation. Independent jobs go into the same answer as several Agent calls, so that they run at the same time. Do small tasks yourself.\n");
     }
     if matches!(tier, "medium" | "full") {
-        prompt.push_str("\n# Background commands\nUse BackgroundStart for a long noninteractive command when independent work can continue. Keep its task ID and use BackgroundOutput to check progress and actual exit status before reporting success. Use BackgroundList to recover IDs and BackgroundStop to terminate work. Avoid tight polling. These are shell jobs, not agents; they stop on CLI exit, session switch, or switching to simple tools. Foreground turn cancellation does not stop them.\n");
+        prompt.push_str("\n# Background commands\nUse BackgroundStart for a long noninteractive command when independent work can continue. Keep its task ID and use BackgroundOutput to check progress and actual exit status before reporting success. Use BackgroundList to recover IDs and BackgroundStop to terminate work. When you need a result or the next event of a job before you can go on, use BackgroundWait instead of sleep or polling. These are shell jobs, not agents; they stop on CLI exit, session switch, or switching to simple tools. Foreground turn cancellation does not stop them.\n");
         if auto_background_bash_enabled() {
             prompt.push_str("Bash auto-background is enabled: commands run once, return normal results within 60 seconds, or hand off the same process with a task ID and partial output. Follow up with BackgroundOutput or BackgroundStop; never rerun merely because of handoff. Cancellation before handoff stops the command. Default total timeout is 1 hour; an explicit Bash timeout (capped at 600000ms) includes foreground and background time, and a shorter timeout is respected before handoff. BackgroundOutput exposes health including running status and time since output, with long_running flagged after 300 seconds. Silence alone does not prove a hang.\n");
         }
@@ -1225,6 +1225,52 @@ async fn answer_aside(agent: &Agent, question: String, renderer: &mut Renderer, 
         _ = cancel.cancelled() => renderer.stopped(),
         Some((id, question, answer)) = asides.next() => renderer.aside(id, question, Some(answer)),
     }
+}
+
+/// `/skill skill-importer`. `confirm` asks the user; None when nobody can be asked.
+async fn import_skill(agent: &Agent, model: &str, config: &Config, skills: &mut crate::skills::Skills, args: &str, renderer: &mut Renderer,
+    cancel: &CancellationToken, confirm: Option<&mut dyn FnMut() -> bool>) -> anyhow::Result<()> {
+    use crate::skill_import::{Cache, Import, Options, NAME};
+    let options = Options::parse(args)?;
+    let folder = config::global_config_dir();
+    let servers = config.active_mcp();
+    let mut import = Import::read(&options, &config.working_dir, &folder.join("skills"),
+        MCP_REPORT.lock().iter().flat_map(|(_, tools)| tools.iter().flatten().cloned()).collect())?;
+    if options.check_only() { eprintln!("{}", import.findings(&servers)); return Ok(()); }
+    import.may_install(options.force())?;
+    // Internal skills win, so the new one could never be started.
+    let taken = skills.registry.read().skills.iter().any(|skill| skill.bundled && std::iter::once(&skill.name).chain(&skill.aliases).any(|name| name.eq_ignore_ascii_case(import.name())));
+    anyhow::ensure!(!taken, "mycli has an internal skill named {}. Choose another name with --name.", import.name());
+    let instructions = skills.registry.read().load(NAME, true).map_err(anyhow::Error::msg)?.content;
+    renderer.notice(&format!("{} → {} · {} passages for {model}. Esc stops; what is done is kept.", import.name(), import.target().display(), import.open()));
+    {
+        let _live = crate::transcript::work();
+        let _keys = keys::KeyWatcher::start(cancel.clone());
+        let mut cache = Cache::open(folder.join(".skill-import").join(format!("{}.json", import.name())), model);
+        let ask = |system: String, question: String| {
+            let answer = agent.ask(&system, &question);
+            async move { answer.await.map_err(anyhow::Error::from) }
+        };
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => { renderer.stopped(); anyhow::bail!("Import stopped, nothing installed. The same command goes on where it was."); }
+            done = import.translate(&instructions, options.verify(), &mut cache, ask, |line| renderer.notice(&line)) => done?,
+        }
+    }
+    eprintln!("\n{}\n{}", import.diff(), import.summary(&servers));
+    let yes = options.yes || confirm.is_some_and(|confirm| confirm());
+    if !yes {
+        renderer.notice("Not installed. The answers are kept: the same command shows this again at once; --yes installs without asking.");
+        return Ok(());
+    }
+    let backup = import.install(options.force(), model, &servers)?;
+    skills.reload(config)?;
+    let found = skills.registry.read().skills.iter().find(|skill| skill.name.eq_ignore_ascii_case(import.name())).and_then(|skill| skill.path.clone());
+    let there = found.is_some_and(|path| std::path::Path::new(&path).parent() == import.target().canonicalize().ok().as_deref());
+    renderer.notice(&format!("Installed {}. Details: IMPORT.md in that folder. {}", import.target().display(), if there { format!("Start it with /skill {}", import.name()) }
+        else { "It is not offered yet: add its folder to skill_paths, or another skill has the same name (/skill paths).".into() }));
+    if let Some(backup) = backup { renderer.notice(&format!("The one before is in {}", backup.display())); }
+    Ok(())
 }
 
 /// Run one turn. True when the model finished it, false after an interruption
@@ -2283,6 +2329,14 @@ pub async fn run(cli: Cli, config: Config) -> anyhow::Result<()> {
                 "paths" | "path" => { println!("{}", skills.path_info()); return Ok(()); }
                 _ => {}
             }
+            if skills.is_importer(name) {
+                let cancel = arm_turn_cancel();
+                running.store(true, Ordering::Relaxed);
+                let done = import_skill(&agent, &current_model, &config, &mut skills, args, &mut Renderer::new(), &cancel, None).await;
+                session.sync(&agent, &config, &current_model)?;
+                return done;
+            }
+            for missing in skills.missing(name, &config) { eprintln!("  {YELLOW}{name} needs {missing}{RESET}"); }
             expanded = skills.expand(name, Some(args))?;
             &expanded
         } else { prompt };
@@ -2458,6 +2512,19 @@ pub async fn run(cli: Cli, config: Config) -> anyhow::Result<()> {
                 let (name, rest) = args.split_once(char::is_whitespace).unwrap_or((args, ""));
                 (name.to_string(), rest.trim().to_string())
             };
+            if skills.is_importer(&name) {
+                let cancel = arm_turn_cancel();
+                running.store(true, Ordering::Relaxed);
+                let mut confirm = || matches!(read_line(&mut editor, "Install this skill? [y/N] ", "", false).as_deref().map(str::trim), Ok("y" | "Y" | "yes"));
+                let done = import_skill(&agent, &current_model, &config, &mut skills, &arguments, &mut renderer, &cancel, Some(&mut confirm)).await;
+                running.store(false, Ordering::Relaxed);
+                if let Err(error) = done { renderer.error(&format!("{error:#}")); }
+                if cancel.is_cancelled() { keys::restore(waiting.drain(..).chain(crate::steer::take()).collect()); }
+                status::update_usage(&agent.usage());
+                session.sync(&agent, &config, &current_model)?;
+                continue;
+            }
+            for missing in skills.missing(&name, &config) { renderer.notice(&format!("{YELLOW}{name} needs {missing}{RESET}")); }
             match skills.expand(&name, Some(&arguments)) {
                 Ok(expanded) => { renderer.notice(&format!("skill → {name}")); input = expanded; }
                 Err(error) => { renderer.error(&format!("{error:#}")); continue; }
@@ -2927,7 +2994,7 @@ mod balance_tests {
         };
         for tier in ["simple", "medium", "full", "invalid"] {
             let tools = build_tools(tier, root.path(), &skills);
-            for name in ["BackgroundStart", "BackgroundList", "BackgroundOutput", "BackgroundStop"] {
+            for name in ["BackgroundStart", "BackgroundList", "BackgroundOutput", "BackgroundWait", "BackgroundStop"] {
                 assert_eq!(tools.iter().any(|t| t.name() == name), matches!(tier, "medium" | "full"), "{tier}: {name}");
             }
             if tier == "simple" { assert_eq!(tools.len(), 3); }

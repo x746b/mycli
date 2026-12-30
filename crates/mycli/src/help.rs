@@ -104,6 +104,7 @@ pub const GROUPS: &[Group] = &[
             usages: &[
                 usage!("/skill", "Pick a skill to run"),
                 usage!("/skill <name> [args]", "Run a skill with optional arguments"),
+                usage!("/skill skill-importer <path>", "Bring a Claude Code skill over; --check only shows what would change"),
                 usage!("/skill list", "List available skills"),
                 usage!("/skill paths", "Show where skills are loaded from"),
                 usage!("/skill reload", "Reload the skill catalog (conversation kept)"),
@@ -278,7 +279,12 @@ pub fn overview(width: usize) -> String {
         out.push_str(&format!("{ACCENT}{}{RESET}\n", group.title));
         for c in group.commands {
             let name = format!("/{}", c.name);
-            let h = hint(c);
+            // Whole words only; /help <command> has them all.
+            let mut h = hint(c);
+            while h.chars().count() > hint_width {
+                let Some((shorter, _)) = h.trim_end_matches(" · …").rsplit_once(" · ") else { break };
+                h = format!("{shorter} · …");
+            }
             let h_len = h.chars().count();
             let pad = hint_width.saturating_sub(h_len).max(2);
             let start = 2 + name_width + h_len + pad;

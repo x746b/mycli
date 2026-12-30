@@ -5,7 +5,7 @@ use cersei_tools::{output, session_shell_state, PermissionLevel, Tool, ToolCateg
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{collections::VecDeque, path::PathBuf, process::Stdio, sync::{Arc, LazyLock}, time::Duration};
+use std::{collections::VecDeque, path::PathBuf, process::Stdio, sync::{atomic::{AtomicBool, Ordering}, Arc, LazyLock}, time::Duration};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::time::Instant;
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
@@ -15,6 +15,12 @@ const MAX_RECORDS: usize = 32;
 const ARCHIVE_BYTES: usize = 1024 * 1024; // per stream; at most 64 MiB retained
 const MAX_TIMEOUT: u64 = 86_400_000;
 const BASH_HANDOFF: Duration = Duration::from_secs(60);
+/// Kept for the next BackgroundWait, per stream.
+const UNREAD_BYTES: usize = 64 * 1024;
+/// Kept of the line that matched.
+const MATCH_BYTES: usize = 2000;
+const WAIT_DEFAULT: u64 = 300_000;
+const WAIT_MAX: u64 = 600_000;
 const HEALTH_AFTER: Duration = Duration::from_secs(300);
 pub static MANAGER: LazyLock<Manager> = LazyLock::new(Manager::default);
 
@@ -32,15 +38,47 @@ struct Output {
     head: Vec<u8>,
     tail: VecDeque<u8>,
     total: u64,
+    /// What BackgroundWait has not returned yet; the oldest is dropped.
+    unread: Vec<u8>,
+    lost: usize,
 }
 impl Output {
     fn push(&mut self, bytes: &[u8]) {
         self.total += bytes.len() as u64;
+        self.unread.extend_from_slice(bytes);
+        if self.unread.len() > 2 * UNREAD_BYTES {
+            // Whole lines only: half of one could match, or fail to.
+            let least = self.unread.len() - UNREAD_BYTES;
+            let to = self.unread[least..].iter().position(|b| *b == b'\n').map_or(least, |at| least + at + 1);
+            self.unread.drain(..to);
+            self.lost += to;
+        }
         let head = bytes.len().min((output::MODEL_OUTPUT_BYTES / 2).saturating_sub(self.head.len()));
         self.head.extend_from_slice(&bytes[..head]);
         self.tail.extend(&bytes[head..]);
         let excess = self.tail.len().saturating_sub(output::MODEL_OUTPUT_BYTES / 2);
         self.tail.drain(..excess);
+    }
+    /// How far to read: up to the first line that matches, or all of them. An
+    /// unfinished line waits for its rest, unless nothing more can come.
+    fn next_lines(&self, pattern: Option<&regex::bytes::Regex>, ended: bool) -> (usize, Option<String>) {
+        let mut from = 0;
+        while from < self.unread.len() {
+            let end = match self.unread[from..].iter().position(|b| *b == b'\n') {
+                Some(at) => from + at + 1,
+                None if ended => self.unread.len(),
+                None => break,
+            };
+            let line = self.unread[from..end].trim_ascii_end();
+            from = end;
+            if pattern.is_some_and(|pattern| pattern.is_match(line)) {
+                return (from, Some(String::from_utf8_lossy(&line[..line.len().min(MATCH_BYTES)]).into_owned()));
+            }
+        }
+        (from, None)
+    }
+    fn take(&mut self, to: usize) -> String {
+        String::from_utf8_lossy(&self.unread.drain(..to).collect::<Vec<_>>()).into_owned()
     }
     fn text(&self) -> String {
         let mut bytes = self.head.clone();
@@ -61,6 +99,8 @@ struct Progress {
     notified: bool,
     health_notified: bool,
     last_output_at: Option<Instant>,
+    /// The last line BackgroundWait returned was on stderr.
+    waited_err: bool,
     finished_at: Option<Instant>,
 }
 struct Job {
@@ -79,6 +119,12 @@ struct Job {
     progress: Mutex<Progress>,
     cancel: CancellationToken,
     finished: CancellationToken,
+    /// New output arrived.
+    output: tokio::sync::Notify,
+    /// Bash that was not handed off (yet).
+    foreground: AtomicBool,
+    /// BackgroundWait has reported its end.
+    seen_end: AtomicBool,
 }
 impl Job {
     fn snapshot(&self, include_output: bool) -> Value {
@@ -135,6 +181,9 @@ struct Start {
     /// Run outside the sandbox. Set from the approved request, never parsed here.
     #[serde(skip)]
     escape: bool,
+    /// Bash waits for it. Watches must not use up its place.
+    #[serde(skip)]
+    foreground: bool,
 }
 
 impl Manager {
@@ -150,7 +199,8 @@ impl Manager {
             return Err(format!("timeout must be 1–{MAX_TIMEOUT} milliseconds"));
         }
         let mut jobs = self.jobs.lock();
-        if jobs.iter().filter(|job| !job.finished.is_cancelled()).count() >= MAX_RUNNING {
+        let background = |job: &&Arc<Job>| !job.finished.is_cancelled() && !job.foreground.load(Ordering::Relaxed);
+        if !input.foreground && jobs.iter().filter(background).count() >= MAX_RUNNING {
             return Err(format!("At most {MAX_RUNNING} background commands may run at once. Stop or wait for one first."));
         }
         let shell = session_shell_state(&ctx.session_id);
@@ -182,8 +232,9 @@ impl Manager {
             progress: Mutex::new(Progress { state: State::Running, exit_code: None, error: None,
                 stdout: Output::default(), stderr: Output::default(), notified: false,
                 health_notified: false,
-                last_output_at: None, finished_at: None }),
-            cancel: CancellationToken::new(), finished: CancellationToken::new(),
+                last_output_at: None, waited_err: false, finished_at: None }),
+            cancel: CancellationToken::new(), finished: CancellationToken::new(), output: Default::default(),
+            foreground: AtomicBool::new(input.foreground), seen_end: AtomicBool::new(false),
         });
         if jobs.len() >= MAX_RECORDS {
             if let Some(index) = jobs.iter().position(|job| job.finished.is_cancelled()) { jobs.remove(index); }
@@ -261,6 +312,73 @@ impl Manager {
         Self::request_stop(&job);
         job.finished.cancelled().await;
         Ok(job.snapshot(true))
+    }
+    /// Sleep until a job prints a line that matches, or ends. Lines are
+    /// returned once, so the next call goes on after them.
+    async fn wait(&self, session: &str, input: Wait, user_waits: impl Fn() -> bool) -> Result<Value, String> {
+        let pattern = input.pattern.as_deref().filter(|p| !p.is_empty()).map(|p| regex::bytes::Regex::new(p)
+            .map_err(|e| format!("pattern is not a valid regular expression: {e}"))).transpose()?;
+        // Without an ID: those that run now, or ended without anyone looking.
+        let jobs: Vec<Arc<Job>> = match input.id.as_deref().filter(|id| !id.is_empty()) {
+            Some(id) => vec![self.get(session, id)?],
+            None => self.jobs.lock().iter().filter(|job| job.session == session && !job.foreground.load(Ordering::Relaxed)
+                && !job.seen_end.load(Ordering::Relaxed)).cloned().collect(),
+        };
+        if jobs.is_empty() { return Err("No background job runs in this session.".into()); }
+        let deadline = Instant::now() + Duration::from_millis(input.timeout.unwrap_or(WAIT_DEFAULT).clamp(1, WAIT_MAX));
+        let (job, reason, lines, found) = loop {
+            // Registered before looking, so that nothing arrives in between.
+            let mut wakes: Vec<_> = jobs.iter().map(|job| Box::pin(job.output.notified())).collect();
+            for wake in &mut wakes { wake.as_mut().enable(); }
+            // Taken under the same lock that found it, and nothing waits after
+            // that: a line is returned, or it is still there.
+            let look = |job: &Arc<Job>| {
+                let ended = job.finished.is_cancelled();
+                let mut p = job.progress.lock();
+                // The streams take turns, or a busy one would hide the other.
+                for err in [!p.waited_err, p.waited_err] {
+                    let output = if err { &mut p.stderr } else { &mut p.stdout };
+                    if let (to, Some(line)) = output.next_lines(pattern.as_ref(), ended) {
+                        let lines = output.take(to);
+                        p.waited_err = err;
+                        return Some(("matched", lines, Some(line)));
+                    }
+                }
+                ended.then(|| {
+                    let Progress { stdout, stderr, .. } = &mut *p;
+                    let lines = [stdout, stderr].map(|output| { let (to, _) = output.next_lines(None, true); output.take(to) }).concat();
+                    ("finished", lines, None)
+                })
+            };
+            if let Some((job, (reason, lines, found))) = jobs.iter().find_map(|job| Some((job, look(job)?))) { break (job.clone(), reason, lines, found); }
+            if user_waits() { break (jobs[0].clone(), "user_message", String::new(), None); }
+            if Instant::now() >= deadline { break (jobs[0].clone(), "timeout", String::new(), None); }
+            tokio::select! {
+                _ = futures::future::select_all(wakes) => {}
+                _ = futures::future::select_all(jobs.iter().map(|job| Box::pin(job.finished.cancelled()))) => {}
+                _ = tokio::time::sleep_until(deadline) => {}
+                // For the user's message, which cannot wake this.
+                _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+            }
+        };
+        let mut value = job.snapshot(false);
+        let mut p = job.progress.lock();
+        if let Some(line) = found { value["match"] = json!(line); }
+        let lost = std::mem::take(&mut p.stdout.lost) + std::mem::take(&mut p.stderr.lost);
+        let state = p.state;
+        drop(p);
+        if reason == "finished" { job.seen_end.store(true, Ordering::Relaxed); }
+        if lost > 0 { value["lost_bytes"] = json!(lost); }
+        value["reason"] = json!(reason);
+        value["lines"] = json!(output::excerpt(lines.trim_end(), output::MODEL_OUTPUT_BYTES / 2));
+        value["next"] = json!(match (reason, state) {
+            ("matched", _) => "Handle this line. Call BackgroundWait again for the next one; it goes on after these lines.",
+            ("finished", State::TimedOut) => "The job reached its own time limit and was stopped. Start it again if it is still needed.",
+            ("finished", _) => "The job has ended; check status and exit_code. Do not wait for it again.",
+            ("timeout", _) => "Nothing matched yet. The job still runs. Do other useful work or wait again.",
+            _ => "The user sent a message, which follows now. The job still runs.",
+        });
+        Ok(value)
     }
     fn request_stop(job: &Job) {
         let mut p = job.progress.lock();
@@ -348,6 +466,7 @@ async fn drain(mut pipe: impl AsyncRead + Unpin, file: std::fs::File, job: Arc<J
             output.push(&bytes[..n]);
             p.last_output_at = Some(Instant::now());
         }
+        job.output.notify_waiters();
         let count = n.min(ARCHIVE_BYTES.saturating_sub(saved));
         file.write_all(&bytes[..count]).await?;
         saved += count;
@@ -408,7 +527,7 @@ async fn execute_bash(manager: &Manager, input: Value, ctx: &ToolContext, handof
         command: args.command.clone(),
         description: args.command.trim().chars().take(256).collect(),
         timeout: args.timeout.map(|ms| ms.min(600_000)),
-        escape,
+        escape, foreground: true,
     }, ctx) {
         Ok(job) => job,
         Err(error) => return ToolResult::error(error),
@@ -442,6 +561,7 @@ async fn execute_bash(manager: &Manager, input: Value, ctx: &ToolContext, handof
         bash_result(&job)
     } else {
         job.progress.lock().notified = false;
+        job.foreground.store(false, Ordering::Relaxed);
         let mut value = job.snapshot(true);
         value["background"] = json!(true);
         value["instruction"] = json!(format!(
@@ -474,23 +594,28 @@ fn bash_result(job: &Job) -> ToolResult {
     result.with_metadata(value)
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Wait { id: Option<String>, pattern: Option<String>, timeout: Option<u64> }
+
 #[derive(Clone, Copy)]
-enum Action { Start, List, Output, Stop }
+enum Action { Start, List, Output, Wait, Stop }
 struct BackgroundTool(Action);
 pub fn tools() -> Vec<Box<dyn Tool>> {
-    [Action::Start, Action::List, Action::Output, Action::Stop].into_iter()
+    [Action::Start, Action::List, Action::Output, Action::Wait, Action::Stop].into_iter()
         .map(|a| Box::new(BackgroundTool(a)) as Box<dyn Tool>).collect()
 }
 #[async_trait]
 impl Tool for BackgroundTool {
     fn name(&self) -> &str {
-        match self.0 { Action::Start => "BackgroundStart", Action::List => "BackgroundList", Action::Output => "BackgroundOutput", Action::Stop => "BackgroundStop" }
+        match self.0 { Action::Start => "BackgroundStart", Action::List => "BackgroundList", Action::Output => "BackgroundOutput", Action::Wait => "BackgroundWait", Action::Stop => "BackgroundStop" }
     }
     fn description(&self) -> &str {
         match self.0 {
             Action::Start => "Start a noninteractive shell command in the background and return its task ID immediately. Continue other work, then use BackgroundOutput to check incremental output and actual exit status. Maximum 4 running jobs; default timeout 1 hour, maximum 24 hours. Jobs stop when MyCLI exits, the session changes, or tools switch to simple. No subagent is launched. Cwd/environment are copied from this session's Bash state; changes in the job do not affect foreground commands.",
             Action::List => "List this session's background shell jobs and actual status. Records are in-memory and bounded to the latest 32 jobs across sessions; completed records can be evicted.",
-            Action::Output => "Read a background job's current bounded stdout/stderr, exit status, archive paths, and health snapshot without waiting. Health includes running status, elapsed seconds, and seconds since output (since start if none); long_running becomes true at 300 seconds. Silence does not prove a hang and does not stop a job. Running is not success. Archives retain the first 1 MiB per stream and are deleted on eviction or CLI exit. Avoid repeated polling; do other work between checks.",
+            Action::Output => "Read a background job's current bounded stdout/stderr, exit status, archive paths, and health snapshot without waiting. Health includes running status, elapsed seconds, and seconds since output (since start if none); long_running becomes true at 300 seconds. Silence does not prove a hang and does not stop a job. Running is not success. Archives retain the first 1 MiB per stream and are deleted on eviction or CLI exit. Avoid repeated polling: do other work between checks, or use BackgroundWait.",
+            Action::Wait => "Wait until a background job ends or, with `pattern`, until it prints a line that matches this regular expression. Returns at once if such a line is already there. `reason` says why it returned: matched, finished, timeout or user_message. Every call goes on after the lines the last one returned, so call it in a loop to handle events one by one. Use it instead of sleep or repeated BackgroundOutput. It does not stop the job.",
             Action::Stop => "Terminate a background command's process group and wait for exit and output cleanup. Returns the actual final status; an already finished job keeps its original result.",
         }
     }
@@ -510,6 +635,11 @@ impl Tool for BackgroundTool {
                 schema
             }
             Action::List => json!({"type":"object", "properties":{}, "additionalProperties":false}),
+            Action::Wait => json!({"type":"object", "additionalProperties":false, "properties":{
+                "id":{"type":"string", "description":"Task ID from BackgroundStart. Without it: whichever job of this session comes first"},
+                "pattern":{"type":"string", "description":"Regular expression for one line of output, e.g. ^EVENT. Without it: wait for the end of the job"},
+                "timeout":{"type":"integer", "description":"How long to wait, in milliseconds (default 300000)", "minimum":1, "maximum":WAIT_MAX}
+            }}),
             _ => json!({"type":"object", "additionalProperties":false, "properties":{"id":{"type":"string"}}, "required":["id"]}),
         }
     }
@@ -541,6 +671,11 @@ async fn execute(manager: &Manager, action: Action, input: Value, ctx: &ToolCont
             Action::List => {
                 serde_json::from_value::<Empty>(input).map_err(|e| format!("Invalid input: {e}"))?;
                 Ok(manager.list(&ctx.session_id))
+            }
+            Action::Wait => {
+                let wait: Wait = serde_json::from_value(input).map_err(|e| format!("Invalid input: {e}"))?;
+                let inbox = ctx.extensions.get::<cersei_agent::Inbox>();
+                manager.wait(&ctx.session_id, wait, || inbox.as_ref().is_some_and(|inbox| !inbox.waiting().is_empty())).await
             }
             Action::Output | Action::Stop => {
                 let id: Id = serde_json::from_value(input).map_err(|e| format!("Invalid input: {e}"))?;
@@ -578,7 +713,7 @@ pub fn summary(result: &str) -> Option<(String, Vec<String>)> {
             let mut lines = Vec::new();
             if !label(&job).is_empty() { lines.push(label(&job)); }
             if let Some(error) = job["error"].as_str() { lines.push(error.into()); }
-            for stream in ["stdout", "stderr"] {
+            for stream in ["lines", "stdout", "stderr"] {
                 lines.extend(job[stream].as_str().unwrap_or("").lines().map(crate::output_view::safe_text));
             }
             Some((format!("background job {}", state(&job)?), lines))
@@ -608,7 +743,7 @@ mod tests {
             extensions: cersei_tools::Extensions::default() }
     }
     fn start(manager: &Manager, ctx: &ToolContext, command: &str, timeout: u64) -> Arc<Job> {
-        manager.start(Start { command: command.into(), description: "test job".into(), timeout: Some(timeout), escape: false }, ctx).unwrap()
+        manager.start(Start { command: command.into(), description: "test job".into(), timeout: Some(timeout), escape: false, foreground: false }, ctx).unwrap()
     }
     async fn finished(job: &Job) {
         tokio::time::timeout(Duration::from_secs(5), job.finished.cancelled()).await.unwrap();
@@ -782,6 +917,58 @@ mod tests {
         assert_eq!(result["stdout"], "ready");
     }
     #[tokio::test]
+    async fn wait_returns_events_one_by_one_and_then_the_end() {
+        let manager = Manager::default();
+        let (dir, ctx) = gated_context();
+        let job = start(&manager, &ctx, "echo noise; echo EVENT one; echo EVENT two; read x < gate; printf 'EVENT last'; exit 3", 60_000);
+        let wait = |pattern: Option<&str>, timeout| manager.wait(&ctx.session_id, Wait { id: Some(job.id.clone()), pattern: pattern.map(Into::into), timeout: Some(timeout) }, || false);
+        let first = wait(Some("^EVENT"), 5000).await.unwrap();
+        assert_eq!((first["reason"].as_str(), first["match"].as_str(), first["lines"].as_str()), (Some("matched"), Some("EVENT one"), Some("noise\nEVENT one")));
+        assert_eq!(wait(Some("^EVENT"), 5000).await.unwrap()["match"], "EVENT two");
+        assert_eq!(wait(Some("^EVENT"), 50).await.unwrap()["reason"], "timeout");
+        assert_eq!(wait(None, 50).await.unwrap()["reason"], "timeout");
+        let started = Instant::now();
+        let told = manager.wait(&ctx.session_id, Wait { id: Some(job.id.clone()), pattern: None, timeout: None }, || true).await.unwrap();
+        assert_eq!((told["reason"].as_str(), started.elapsed() < Duration::from_secs(2)), (Some("user_message"), true));
+        let release = async { tokio::time::sleep(Duration::from_millis(100)).await; std::fs::write(dir.path().join("gate"), "x\n").unwrap(); };
+        let (last, ()) = tokio::join!(wait(Some("^EVENT"), 5000), release);
+        assert_eq!(last.unwrap()["match"], "EVENT last", "also without a line end");
+        let end = wait(Some("^EVENT"), 5000).await.unwrap();
+        assert_eq!((end["reason"].as_str(), end["exit_code"].as_i64()), (Some("finished"), Some(3)));
+        assert!(wait(Some("("), 50).await.unwrap_err().contains("regular expression"));
+        assert!(manager.wait("other session", Wait { id: Some(job.id.clone()), pattern: None, timeout: None }, || false).await.is_err());
+    }
+    #[tokio::test]
+    async fn wait_covers_several_jobs_both_streams_and_a_cancelled_call() {
+        let manager = Manager::default();
+        let (dir, ctx) = gated_context();
+        let any = |pattern: &str, timeout| manager.wait(&ctx.session_id, Wait { id: None, pattern: Some(pattern.into()), timeout: Some(timeout) }, || false);
+        assert!(any(".", 50).await.is_err());
+        let quiet = start(&manager, &ctx, "echo first; read x < gate", 60_000);
+        wait_output(&quiet, |text| text.contains("first")).await;
+        // Dropped while it waits: the line is still there afterwards.
+        assert!(tokio::time::timeout(Duration::from_millis(100), any("nothing", 5000)).await.is_err());
+        assert_eq!(any(".", 5000).await.unwrap()["match"], "first");
+        let loud = start(&manager, &ctx, "for n in 1 2 3; do echo out$n; done; echo ERROR >&2; sleep 30", 60_000);
+        wait_output(&loud, |text| text.contains("out3")).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let mut seen = Vec::new();
+        for _ in 0..4 { let value = any(".", 5000).await.unwrap(); assert_eq!(value["id"], loud.id.as_str()); seen.push(value["match"].as_str().unwrap().to_string()); }
+        assert!(seen[..2].contains(&"ERROR".to_string()), "stderr has its turn: {seen:?}");
+        std::fs::write(dir.path().join("gate"), "x\n").unwrap();
+        let end = any("nothing", 5000).await.unwrap();
+        assert_eq!((end["id"].as_str(), end["reason"].as_str()), (Some(quiet.id.as_str()), Some("finished")));
+        assert_eq!(any("nothing", 50).await.unwrap()["reason"], "timeout", "an end is reported once");
+        manager.shutdown(None).await;
+    }
+    #[test]
+    fn unread_output_is_cut_at_a_line_and_counted() {
+        let mut output = Output::default();
+        for n in 0..30_000 { output.push(format!("line {n}\n").as_bytes()); }
+        assert!(output.lost > 0 && output.unread.starts_with(b"line ") && output.unread.len() <= 2 * UNREAD_BYTES);
+        assert_eq!(output.lost + output.unread.len(), output.total as usize);
+    }
+    #[tokio::test]
     async fn successful_and_failed_commands_report_exit_and_both_streams() {
         let manager = Manager::default();
         let ctx = context();
@@ -893,7 +1080,7 @@ mod tests {
         let manager = Manager::default();
         let ctx = context();
         for _ in 0..MAX_RUNNING { start(&manager, &ctx, "sleep 30", 60_000); }
-        assert!(manager.start(Start { command: "true".into(), description: "extra".into(), timeout: None, escape: false }, &ctx).is_err());
+        assert!(manager.start(Start { command: "true".into(), description: "extra".into(), timeout: None, escape: false, foreground: false }, &ctx).is_err());
         manager.shutdown(Some(&ctx.session_id)).await;
         let active = start(&manager, &ctx, "sleep 30", 60_000);
         for _ in 0..MAX_RECORDS + 1 {

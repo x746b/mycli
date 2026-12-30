@@ -6,3 +6,4 @@ bench/__pycache__/
 /bin/
 /latex_test.md
 /mycli-[0-9]*
+__pycache__/

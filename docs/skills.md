@@ -53,8 +53,10 @@ file order. Within each root paths are sorted. The first matching name/alias win
 Searches include nested directories up to eight levels and follow symlinks with loop
 protection. Supporting Markdown beneath a `SKILL.md` folder is not listed separately.
 
-Standard roots are `.config/mycli/skills`, `.claude/commands`, `.claude/skills`, and
-`.agents/skills`. The user `.config` root honors `XDG_CONFIG_HOME`.
+The standard root is `.config/mycli/skills`, in the project and for the user, where it honors
+`XDG_CONFIG_HOME`. Hidden folders are skipped. The folders of Claude Code (`.claude/skills`,
+`.claude/commands`, `.agents/skills`) were searched up to 3.3 and are not any more; bring a skill
+over with the [importer](skill-import.md), or add such a folder to `skill_paths`.
 
 Add collections, individual skill folders, or a `SKILL.md` path in `config.toml`:
 
@@ -84,12 +86,14 @@ Then run `/skill reload` followed by `/skill review-code src/main.rs`.
 Supported Claude-style metadata: `name`, quoted/multiline `description`,
 `argument-hint`, `allowed-tools`, `user-invocable`, and `disable-model-invocation`.
 `aliases` is additionally supported as a comma-separated string or YAML list.
+`requires-tier` (`medium`, `full`) and `requires-mcp` (server names) make mycli say what is
+missing when you start the skill.
 Nested command files without a declared name use names such as `team:review`.
 
 Templates expand `$ARGUMENTS`, `$ARGUMENTS_SUFFIX`, `$0`, `$1`, `$ARGUMENTS[0]`, and
 `${CLAUDE_SKILL_DIR}`. Positional arguments split on whitespace; full arguments retain
 their original text. The model receives the external skill directory to resolve
-references. Scripts/references are loaded or executed only through ordinary model
+references. In an awk program write `$(1)`, since `$1` is replaced. Scripts/references are loaded or executed only through ordinary model
 tool calls. Shell substitutions, Claude hooks, forked contexts, model routing, and
 automatic permission grants are not implemented. `allowed-tools` is metadata only.
 

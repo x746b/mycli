@@ -475,6 +475,8 @@ async fn run_agent_streaming_inner(
     });
 
     tool_ctx.extensions.insert(crate::agent_tool::CallerEvents(event_tx.clone()));
+    // A tool that waits ends early when the user has something to say.
+    tool_ctx.extensions.insert(agent.inbox());
 
     // Agentic loop
     loop {

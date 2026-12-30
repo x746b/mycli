@@ -28,6 +28,7 @@ mod steer;
 mod suggest;
 mod status;
 mod skills;
+mod skill_import;
 mod sessions;
 mod memory;
 mod menu;

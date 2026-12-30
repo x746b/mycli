@@ -59,9 +59,13 @@ impl Skills {
         if let Some(path) = path {
             let text = std::fs::read_to_string(&path)
                 .with_context(|| format!("Cannot read {}", path.display()))?;
-            let internal = bundled::parse_catalog(&text)
+            let mut internal = bundled::parse_catalog(&text)
                 .map_err(anyhow::Error::msg)
                 .with_context(|| format!("Invalid skills catalog {}", path.display()))?;
+            // Newer than most catalogs, and mycli's own rather than the user's.
+            // `enabled = false` in the file still removes it.
+            let importer = crate::skill_import::NAME;
+            if !text.contains(importer) { internal.extend(bundled::find_bundled_skill(importer).cloned()); }
             Ok((internal, path.display().to_string()))
         } else {
             Ok((bundled::BUNDLED_SKILLS.clone(), "embedded defaults".into()))
@@ -107,6 +111,30 @@ impl Skills {
         self.source = next.source;
         self.paths = next.paths;
         Ok(())
+    }
+
+    /// Whether `name` is the importer, which mycli runs itself.
+    pub fn is_importer(&self, name: &str) -> bool {
+        self.registry.read().skills.iter().any(|skill| skill.bundled && skill.name == crate::skill_import::NAME
+            && (skill.name.eq_ignore_ascii_case(name) || skill.aliases.iter().any(|alias| alias.eq_ignore_ascii_case(name))))
+    }
+
+    /// What an imported skill needs and this session does not have.
+    pub fn missing(&self, name: &str, config: &Config) -> Vec<String> {
+        let registry = self.registry.read();
+        let Some(path) = registry.skills.iter().find(|s| s.name.eq_ignore_ascii_case(name)).and_then(|s| s.path.clone()) else { return Vec::new() };
+        let Ok((header, _)) = cersei_tools::skills::try_parse_frontmatter(&std::fs::read_to_string(path).unwrap_or_default()) else { return Vec::new() };
+        let rank = |tier: &str| ["simple", "medium", "full"].iter().position(|t| *t == tier);
+        let tier = crate::config::resolve_tool_tier(config);
+        let mut out = Vec::new();
+        if let Some(needed) = header.get("requires-tier").filter(|needed| rank(needed) > rank(tier)) {
+            out.push(format!("{needed} tools (now {tier}; /tools {needed})"));
+        }
+        let on = config.active_mcp();
+        for server in header.get("requires-mcp").into_iter().flat_map(|list| list.split(',')).map(str::trim).filter(|s| !s.is_empty()) {
+            if !on.iter().any(|name| name == server) { out.push(format!("MCP server {server} (not switched on in config.toml)")); }
+        }
+        out
     }
 
     pub fn expand(&self, name: &str, args: Option<&str>) -> Result<String> {

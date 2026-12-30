@@ -80,7 +80,7 @@ mod tests {
     #[test]
     fn external_name_metadata_arguments_and_references_round_trip() {
         let root = tempfile::tempdir().unwrap();
-        let folder = root.path().join(".claude/skills/different-folder");
+        let folder = root.path().join(".config/mycli/skills/different-folder");
         std::fs::create_dir_all(folder.join("references")).unwrap();
         std::fs::write(folder.join("references/details.md"), "Supporting document").unwrap();
         std::fs::write(folder.join("SKILL.md"), "---\nname: 'Review-Thing'\ndescription: >\n  Review the\n  current thing\nargument-hint: '<target>'\nallowed-tools: [Read, Grep]\ndisable-model-invocation: true\n---\nInspect $ARGUMENTS in ${CLAUDE_SKILL_DIR}; first=$0 and $ARGUMENTS[1]").unwrap();
@@ -107,7 +107,7 @@ mod tests {
     #[test]
     fn nested_commands_and_custom_directories_are_loadable() {
         let root = tempfile::tempdir().unwrap();
-        let folder = root.path().join(".claude/commands/team");
+        let folder = root.path().join(".config/mycli/skills/team");
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join("review.md"), "Review $ARGUMENTS").unwrap();
         let external = tempfile::tempdir().unwrap();

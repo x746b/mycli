@@ -15,8 +15,12 @@ One native Rust binary for Linux and macOS. Cloud models work too.
   report. [More](docs/USAGE.md#helper-agents)
 - **Talk to it while it works.** Ctrl+X sends a hint into the running work, Enter queues the
   next prompt, `/btw` asks how it is going. [More](docs/USAGE.md#while-the-model-works)
+- **Brings your Claude Code skills along.** The importer adapts them to mycli's tools, checks
+  every change by script and shows you the diff. [More](docs/skill-import.md)
 - **Finishes your words** while you type and suggests your next prompt.
   [More](docs/USAGE.md#word-prediction)
+
+<img src="docs/images/steering.png" width="760" alt="A side question answered, a hint and a queued prompt while a command runs">
 
 <img src="docs/images/helpers.png" width="640" alt="Two helper agents at work, each with its latest steps">
 
@@ -63,14 +67,14 @@ One native Rust binary for Linux and macOS. Cloud models work too.
    ```
 
 `/settings` changes things, `/help` lists every command. Run `mycli --setup-links` once for
-clickable paths in Konsole or iTerm2.
+clickable paths in Konsole, iTerm2 or herdr.
 
 ![The settings menu, showing the Assistant section](docs/images/menu.png)
 
 ## Documentation
 
 [Usage](docs/USAGE.md) · [All config options](config.example.toml) · [Sessions](docs/sessions.md) ·
-[Context](docs/context-management.md) · [Skills](docs/skills.md) ·
+[Context](docs/context-management.md) · [Skills](docs/skills.md) · [Import skills](docs/skill-import.md) ·
 [Background commands](docs/background-tasks.md) · [Benchmarks](bench/README.md) ·
 [Release notes](docs/releases/)
 

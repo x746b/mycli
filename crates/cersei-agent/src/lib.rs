@@ -225,6 +225,21 @@ Answer briefly from what you know now. Do not call tools and do not continue the
         self.aside_from(messages, &text, max_tokens, reasoning)
     }
 
+    /// Ask the model something that has nothing to do with the conversation:
+    /// no history, no tools. True when the answer was cut off at its limit.
+    pub fn ask(&self, system: &str, question: &str) -> impl std::future::Future<Output = Result<(String, bool)>> + Send + 'static {
+        let request = cersei_provider::CompletionRequest {
+            model: self.model.clone().unwrap_or_default(), messages: vec![Message::user(question)], system: Some(system.into()), tools: Vec::new(),
+            max_tokens: self.max_tokens, temperature: self.temperature, stop_sequences: Vec::new(), options: self.generation_options(),
+        };
+        let (provider, usage) = (self.provider.clone(), self.cumulative_usage.clone());
+        async move {
+            let response = provider.complete_blocking(request).await?;
+            usage.lock().merge(&response.usage);
+            Ok((response.message.get_all_text(), response.stop_reason == StopReason::MaxTokens))
+        }
+    }
+
     /// For messages to the agent while it works.
     pub fn inbox(&self) -> Inbox { self.inbox.clone() }
 

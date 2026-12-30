@@ -6,6 +6,9 @@ immediately continue other work. For example:
 > Run the test suite in the background while you inspect the documentation.
 > Check the test result before reporting that the change is ready.
 
+Since 3.4.0 it can also wait for the next event of a job, for example a log line, without
+polling. A message you send with Ctrl+X ends such a wait at once.
+
 These commands run locally with the same working-directory and environment
 snapshot used by the session's Bash tool. They do not launch another model or
 agent. Launches and stops use MyCLI's existing command-execution permission flow;
@@ -18,6 +21,7 @@ list and output calls require read-only permission.
 | `BackgroundStart` | Start `command` with a short `description`; returns an ID immediately. Optional `timeout` is in milliseconds. |
 | `BackgroundList` | List jobs belonging to the current session, with actual runtime status. |
 | `BackgroundOutput` | Read current stdout/stderr, status, exit code, and archive paths using `id`. Does not wait. |
+| `BackgroundWait` | Sleep until a job prints a line that matches `pattern`, or ends; without `id`, whichever job comes first. `reason` is `matched`, `finished`, `timeout` or `user_message`. Lines are returned once, so calls in a row give one event after the other. Default 5 minutes, at most 10 (`timeout`). |
 | `BackgroundStop` | Terminate the job's process group and wait for shell exit and output cleanup using `id`. |
 
 The user can inspect or stop jobs independently of the model:

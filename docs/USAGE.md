@@ -578,7 +578,7 @@ Designed to match tool complexity to model capability:
 | Tier | Tools | Best for |
 |------|-------|----------|
 | **simple** | Read, Write, Bash | small models — minimal surface, hard to mess up |
-| **medium** | + Edit, Glob, Grep, WebSearch, TodoWrite, Agent, BackgroundStart/List/Output/Stop | 24B+ models — structured tools, edit tolerance helps |
+| **medium** | + Edit, Glob, Grep, WebSearch, TodoWrite, Agent, BackgroundStart/List/Output/Wait/Stop | 24B+ models — structured tools, edit tolerance helps |
 | **full** | + WebFetch, Skill, MCP tools | bigger local and cloud models — full power |
 
 **Auto-detection:** local providers default to `medium`; cloud providers default to `full`.
@@ -934,16 +934,18 @@ Use `/skill` for a picker, `/skill list` for a listing, or `/skill debug failing
 to run a skill directly. These commands work on every tool tier; the model-callable
 `Skill` tool remains on `full`. Both use the same catalog and normal tool permissions.
 
-Internal skills (`simplify`, `remember`, `debug`, `stuck`, `verify`, `commit`, `loop`)
-live in `~/.config/mycli/skills-internal.toml` (`XDG_CONFIG_HOME` supported). Copy the
+Internal skills (`simplify`, `remember`, `debug`, `stuck`, `verify`, `commit`, `loop`,
+`skill-importer`) live in `~/.config/mycli/skills-internal.toml` (`XDG_CONFIG_HOME` supported). Copy the
 bundled [catalog](../skills-internal.toml) there to edit, add, disable, or remove skills.
 `MYCLI_SKILLS` overrides its location; missing files use embedded defaults.
 `/skill reload` applies valid edits without resetting conversation; invalid edits
 leave the active catalog intact. `/skill paths` shows the active file and search roots.
 
-External discovery checks `.config/mycli/skills`, `.claude/commands`, `.claude/skills`,
-and `.agents/skills` in the project and user directories, plus `skill_paths` from
-config. Nested commands and `SKILL.md` folders are supported. Internal names win,
+Your own skills live in `~/.config/mycli/skills/<name>/SKILL.md`, those of a project in
+`.config/mycli/skills/`; `skill_paths` in the config adds other folders. Hidden folders are
+skipped. The folders of Claude Code are not searched, because those skills need tools that
+mycli does not have. `/skill skill-importer <path-or-name>` makes a mycli version of one,
+passage by passage and checked by script: see [importing skills](skill-import.md). Nested commands and `SKILL.md` folders are supported. Internal names win,
 then project, user, and configured paths. Use `$ARGUMENTS` in templates; external
 skills also receive their base directory for references and scripts.
 

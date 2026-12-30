@@ -618,6 +618,11 @@ impl Config {
     }
 
     /// Accept both formats. Named tables win for duplicates in the same file.
+    /// Names of the MCP servers that are switched on.
+    pub fn active_mcp(&self) -> Vec<String> {
+        self.mcp_entries().into_iter().filter(|entry| entry.enabled).map(|entry| entry.name).collect()
+    }
+
     pub fn mcp_entries(&self) -> Vec<McpEntry> {
         let mut servers: BTreeMap<String, McpEntry> = self.mcp.iter()
             .map(|entry| (entry.name.clone(), entry.clone())).collect();

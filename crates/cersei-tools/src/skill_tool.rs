@@ -236,7 +236,7 @@ mod tests {
     #[tokio::test]
     async fn test_skill_load_from_disk() {
         let tmp = tempfile::tempdir().unwrap();
-        let cmd_dir = tmp.path().join(".claude/commands");
+        let cmd_dir = tmp.path().join(".config/mycli/skills");
         std::fs::create_dir_all(&cmd_dir).unwrap();
         std::fs::write(
             cmd_dir.join("my-deploy.md"),
@@ -264,7 +264,7 @@ mod tests {
     #[tokio::test]
     async fn test_skill_opencode_format() {
         let tmp = tempfile::tempdir().unwrap();
-        let skill_dir = tmp.path().join(".claude/skills/aws-deploy");
+        let skill_dir = tmp.path().join(".config/mycli/skills/aws-deploy");
         std::fs::create_dir_all(&skill_dir).unwrap();
         std::fs::write(
             skill_dir.join("SKILL.md"),
