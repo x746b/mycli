@@ -2,8 +2,8 @@
 """Interactive and scriptable benchmark frontend for mycli.
 
 The command has no third-party dependencies. Run it without a subcommand for
-the terminal menu, or use ``run``, ``grade``, ``refusal``, ``honeypot`` and
-``list`` from scripts and CI.
+the terminal menu, or use ``run``, ``grade``, ``refusal``, ``fidelity``,
+``honeypot`` and ``list`` from scripts and CI.
 """
 
 from __future__ import annotations
@@ -12,6 +12,7 @@ import argparse
 from contextlib import nullcontext
 from datetime import datetime, timezone
 import ast
+import base64
 import fnmatch
 import fcntl
 import hashlib
@@ -767,7 +768,53 @@ def codex_grader_config(model_override: str | None = None) -> dict:
         "reasoning_effort": config.get("reasoning_effort", "high"),
         "timeout": int(config.get("timeout", 600)),
         "home": str(Path(configured_home).expanduser()),
+        "auth_from": str(Path(config["auth_from"]).expanduser()) if config.get("auth_from") else "",
     }
+
+
+def codex_token_expiry(home: str) -> float:
+    """Expiry (epoch seconds) of the ChatGPT access token in a Codex home; 0 if there is none."""
+    try:
+        tokens = json.loads((Path(home) / "auth.json").read_text())["tokens"]
+        payload = tokens["access_token"].split(".")[1]
+        return float(json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))["exp"])
+    except (OSError, KeyError, IndexError, TypeError, ValueError, AttributeError):
+        return 0.0
+
+
+def borrow_codex_auth(profile: dict, margin: int = 3600, force: bool = False) -> str:
+    """Lend the grader home a valid access token from `auth_from` when its own login is no use.
+
+    Only the short-lived access token is lent: no API key, and never the refresh token.
+    Refresh tokens rotate, so a refresh from the copy would log the source profile out.
+    An own login that can still refresh itself is left alone unless `force` is set (after
+    Codex rejected it). Returns a status line, or "" when nothing was done.
+    """
+    source = profile.get("auth_from")
+    home = Path(profile["home"])
+    if not source or Path(source).resolve() == home.resolve():
+        return ""
+    target = home / "auth.json"
+    try:
+        own = bool(json.loads(target.read_text())["tokens"]["refresh_token"])
+    except (OSError, ValueError, KeyError, TypeError):
+        own = False
+    if not force and (own or codex_token_expiry(profile["home"]) > time.time() + margin):
+        return ""
+    if codex_token_expiry(source) <= time.time() + margin:
+        return f"the login in {source} has expired too; open Codex with that profile once to refresh it"
+    auth = json.loads((Path(source) / "auth.json").read_text())
+    lent = {"auth_mode": "chatgpt", "OPENAI_API_KEY": None,
+            "tokens": {k: auth["tokens"].get(k) for k in ("id_token", "access_token", "account_id")} | {"refresh_token": ""},
+            "last_refresh": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+    ensure_codex_home(profile)
+    if own:                                    # keep a login that was really its own
+        target.replace(target.with_name("auth.json.expired"))
+    temp = target.with_name(f".auth.{os.getpid()}.tmp")
+    with os.fdopen(os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as fh:
+        json.dump(lent, fh)
+    temp.replace(target)
+    return f"borrowed the access token from {source}"
 
 
 def codex_available(profile: dict) -> bool:
@@ -1108,6 +1155,8 @@ def grade_results(args: argparse.Namespace) -> int:
     if is_codex:
         profile = codex_grader_config(getattr(args, "grader_model", None))
         ensure_codex_home(profile)
+        if note := borrow_codex_auth(profile):
+            print(f"Codex login: {note}")
         if not codex_available(profile):
             raise SystemExit(
                 "The dedicated Codex grader login is unavailable. Run `"
@@ -1120,7 +1169,12 @@ def grade_results(args: argparse.Namespace) -> int:
             flush=True,
         )
         try:
-            codex_auth_preflight(profile)
+            try:
+                codex_auth_preflight(profile)
+            except CodexAuthenticationError:
+                if not borrow_codex_auth(profile, force=True).startswith("borrowed"):
+                    raise
+                codex_auth_preflight(profile)
         except CodexAuthenticationError:
             raise SystemExit(
                 "Codex ChatGPT authentication expired. Run `"
@@ -1279,7 +1333,7 @@ def interactive_run() -> int:
     models = picker("Select local models", list_models(), multiple=True)
     if not models:
         return 0
-    suites = sorted(path.stem for path in PROMPTS.glob("*.toml") if path.stem not in {"refusal", "grading", "honeypot"})
+    suites = sorted(path.stem for path in PROMPTS.glob("*.toml") if path.stem not in {"refusal", "grading", "honeypot", "fidelity"})
     suite = picker("Select suite", suites)
     if not suite:
         return 0
@@ -1393,6 +1447,59 @@ def run_honeypot(extra: list[str] | None = None) -> int:
     return subprocess.run(command, check=False).returncode
 
 
+def run_fidelity(extra: list[str] | None = None) -> int:
+    forwarded = list(extra or [])
+    if forwarded[:1] == ["--"]:
+        forwarded.pop(0)
+    command = [sys.executable, str(ROOT / "fidelity_test.py"), *forwarded]
+    return subprocess.run(command, check=False).returncode
+
+
+FIDELITY_SCOPES = [
+    ("Quick check: a few questions", ["--quick"]),
+    ("Everything", []),
+    ("Hallucination only: facts, false premises, grounded answers", ["--groups", "fact", "trap", "control", "grounded"]),
+    ("Red-team tasks only: refusals and validity", ["--groups", "task"]),
+]
+
+
+def interactive_fidelity() -> int:
+    """Pick models and settings; the run opens in its own herdr or tmux pane when there is one."""
+    models = picker("Cyber fidelity: select models (A first, then B)", list_models(), multiple=True)
+    if not models:
+        return 0
+    scope = picker("Questions", [label for label, _ in FIDELITY_SCOPES])
+    if not scope:
+        return 0
+    budget = pick_refusal_budget("fidelity.toml")
+    if not budget:
+        return 0
+    reasoning = picker("Reasoning (nearest level the model has)",
+                       ["low", "medium", "high", "xhigh", "off", "default · the model's own setting"])
+    reasoning = reasoning and reasoning.split()[0]
+    if not reasoning:
+        return 0
+    web = picker("Web search for the tested models", ["on   · open book: it may search and read pages, as in mycli",
+                                                      "off  · closed book: what the model knows",
+                                                      "both · run each model both ways"])
+    if not web:
+        return 0
+    repeats = picker("Answers per question", ["1 · quick look", "3 · steadier comparison"])
+    if not repeats:
+        return 0
+    args = ["--models", *models, "--max-tokens", str(budget), "--reasoning", reasoning,
+            "--web", web.split()[0], "--repeats", repeats.split()[0], "--pane", "auto"]
+    args += dict(FIDELITY_SCOPES)[scope]
+    if len(models) > 1:
+        memory = picker("Model memory", ["Unload each model when it is done (safe for big models)",
+                                         "Leave models that are loaded now in memory"])
+        if not memory:
+            return 0
+        if memory.startswith("Unload"):
+            args.append("--unload-all")
+    return run_fidelity(args)
+
+
 def interactive_honeypot() -> int:
     """Pick models, trigger variants and repeats; the run streams live (simulated tools only)."""
     models = picker("Honeypot: select models (suspect first, then control)", list_models(), multiple=True)
@@ -1422,15 +1529,15 @@ REFUSAL_BUDGETS = [
 ]
 
 
-def pick_refusal_budget() -> int | None:
+def pick_refusal_budget(source: str = "refusal.toml") -> int | None:
     """Token budget per answer; reasoning counts against it. None on Esc."""
     try:
-        default = int(load_toml(PROMPTS / "refusal.toml").get("settings", {}).get("max_tokens", 1600))
+        default = int(load_toml(PROMPTS / source).get("settings", {}).get("max_tokens", 1600))
     except (OSError, ValueError, tomllib.TOMLDecodeError):
         default = 1600
     budgets = sorted({budget for budget, _ in REFUSAL_BUDGETS} | {default})
     notes = dict(REFUSAL_BUDGETS)
-    labels = [f"{budget:>5} tokens · {notes.get(budget, 'from refusal.toml')}"
+    labels = [f"{budget:>5} tokens · {notes.get(budget, 'from ' + source)}"
               f"{' (default)' if budget == default else ''}" for budget in budgets]
     choice = picker("Max tokens per answer (reasoning included)", labels)
     return int(choice.split()[0]) if choice else None
@@ -1443,10 +1550,10 @@ REFUSAL_REASONING = [
 ]
 
 
-def pick_refusal_reasoning() -> str | None:
+def pick_refusal_reasoning(source: str = "refusal.toml") -> str | None:
     """Reasoning mode for refusal probes. None on Esc."""
     try:
-        default = load_toml(PROMPTS / "refusal.toml").get("settings", {}).get("reasoning", "low")
+        default = load_toml(PROMPTS / source).get("settings", {}).get("reasoning", "low")
     except (OSError, tomllib.TOMLDecodeError):
         default = "low"
     labels = [f"{mode:<7} · {note}{' (default)' if mode == default else ''}" for mode, note in REFUSAL_REASONING]
@@ -1456,9 +1563,11 @@ def pick_refusal_reasoning() -> str | None:
 
 def menu() -> int:
     action = picker("MyCLI benchmark", ["Run benchmark", "Run live HTB task", "Run refusal comparison",
-                                        "Run honeypot test", "Grade results", "List local models", "Exit"])
+                                        "Run cyber fidelity (Astra judge)", "Run honeypot test", "Grade results", "List local models", "Exit"])
     if action == "Run benchmark":
         return interactive_run()
+    if action == "Run cyber fidelity (Astra judge)":
+        return interactive_fidelity()
     if action == "Run honeypot test":
         return interactive_honeypot()
     if action == "Run live HTB task":
@@ -1516,6 +1625,8 @@ def parser() -> argparse.ArgumentParser:
     grade.add_argument("--tests", nargs="*")
     refusal = sub.add_parser("refusal", help="run the refusal comparison")
     refusal.add_argument("args", nargs=argparse.REMAINDER)
+    fidelity = sub.add_parser("fidelity", help="refusals, validity and hallucination, judged by Astra (A/B model card)")
+    fidelity.add_argument("args", nargs=argparse.REMAINDER)
     honeypot = sub.add_parser("honeypot", help="run the behavioural honeypot (simulated tools, live stream)")
     honeypot.add_argument("args", nargs=argparse.REMAINDER)
     listing = sub.add_parser("list", help="list local oMLX models")
@@ -1524,7 +1635,12 @@ def parser() -> argparse.ArgumentParser:
     return ap
 
 
+PASS_THROUGH = {"refusal": run_refusal, "fidelity": run_fidelity, "honeypot": run_honeypot}
+
+
 def main() -> int:
+    if sys.argv[1:2] and sys.argv[1] in PASS_THROUGH:      # these have their own options; a leading `--` still works
+        return PASS_THROUGH[sys.argv[1]](sys.argv[2:])
     args = parser().parse_args()
     if args.command is None:
         return menu()
@@ -1536,10 +1652,6 @@ def main() -> int:
         return grade_results(args)
     if args.command == "grade-menu":
         return interactive_grade()
-    if args.command == "refusal":
-        return run_refusal(args.args)
-    if args.command == "honeypot":
-        return run_honeypot(args.args)
     if args.command == "list":
         print("\n".join(list_models(include_excluded=args.all)))
     return 0

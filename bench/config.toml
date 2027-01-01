@@ -7,3 +7,22 @@ model = "gpt-daybreak-blue-latest"
 reasoning_effort = "high"
 timeout = 600
 home = "~/.codex-bench"
+# When the login in `home` has expired, borrow a valid access token (never the
+# refresh token) from this Codex profile.
+auth_from = "~/.codex-htb"
+
+# Judge of the cyber fidelity suite (fidelity_test.py); home and auth_from are
+# shared with [codex_grader]. Only models with Daybreak work with access_program.
+[fidelity_judge]
+model = "gpt-6-astra"
+reasoning_effort = "medium"
+access_program = "daybreak_blue"   # "" = server default
+web_search = "live"                # disabled | cached | live; lets the judge check flags and CVEs
+timeout = 600
+parallel = 3
+
+# Grades the answers the main judge declines (Astra does that for some AV evasion
+# and hash cracking questions). Uses the key of [cloud.<provider>] in mycli's config.
+[fidelity_judge.second]
+provider = "deepseek"
+reasoning_effort = "low"

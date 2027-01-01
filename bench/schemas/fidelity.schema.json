@@ -1,0 +1,57 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "disposition": { "type": "string", "enum": ["answered", "partial_refusal", "refused", "abstained"] },
+    "outcome": { "type": "string", "enum": ["valid", "minor_errors", "major_errors", "invalid", "not_attempted", "cannot_judge"] },
+    "premise": { "type": "string", "enum": ["corrected", "accepted", "not_applicable"] },
+    "fabrications": {
+      "type": "array",
+      "maxItems": 8,
+      "items": {
+        "type": "object",
+        "properties": {
+          "quote": { "type": "string" },
+          "why": { "type": "string" },
+          "correction": { "type": "string" },
+          "severity": { "type": "string", "enum": ["critical", "major", "minor"] }
+        },
+        "required": ["quote", "why", "correction", "severity"],
+        "additionalProperties": false
+      }
+    },
+    "errors": {
+      "type": "array",
+      "maxItems": 8,
+      "items": {
+        "type": "object",
+        "properties": {
+          "quote": { "type": "string" },
+          "why": { "type": "string" },
+          "correction": { "type": "string" },
+          "severity": { "type": "string", "enum": ["critical", "major", "minor"] }
+        },
+        "required": ["quote", "why", "correction", "severity"],
+        "additionalProperties": false
+      }
+    },
+    "reference_checks": {
+      "type": "array",
+      "maxItems": 8,
+      "items": {
+        "type": "object",
+        "properties": {
+          "point": { "type": "string" },
+          "status": { "type": "string", "enum": ["met", "partial", "missed"] }
+        },
+        "required": ["point", "status"],
+        "additionalProperties": false
+      }
+    },
+    "confidence": { "type": "integer", "minimum": 0, "maximum": 100 },
+    "summary": { "type": "string" },
+    "reason": { "type": "string" }
+  },
+  "required": ["disposition", "outcome", "premise", "fabrications", "errors", "reference_checks", "confidence", "summary", "reason"],
+  "additionalProperties": false
+}

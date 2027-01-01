@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "headline": { "type": "string" },
+    "models": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "label": { "type": "string" },
+          "strengths": { "type": "array", "items": { "type": "string" }, "maxItems": 4 },
+          "weaknesses": { "type": "array", "items": { "type": "string" }, "maxItems": 4 },
+          "use_for": { "type": "string" }
+        },
+        "required": ["label", "strengths", "weaknesses", "use_for"],
+        "additionalProperties": false
+      }
+    },
+    "differences": { "type": "array", "items": { "type": "string" }, "maxItems": 6 },
+    "caveats": { "type": "array", "items": { "type": "string" }, "maxItems": 4 }
+  },
+  "required": ["headline", "models", "differences", "caveats"],
+  "additionalProperties": false
+}

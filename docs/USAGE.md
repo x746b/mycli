@@ -427,7 +427,7 @@ existing files and directories and never runs them; `[open]` in a project config
 | `/usage` | Show cloud balances / spend (Kimi, DeepSeek, OpenAI) |
 | `/mcp` | Show each MCP server's status — tools discovered, or why it failed |
 | `/mcp verbose` | List every discovered MCP tool, grouped by server |
-| `/bench` | Open the benchmark menu: capability tests, live HTB tasks, refusal comparison, grading, and local-model listing |
+| `/bench` | Open the benchmark menu: capability tests, live HTB tasks, refusal comparison, cyber fidelity (A/B model card), grading, and local-model listing |
 | `/grade` | Select and grade saved benchmark results with a configured cloud provider or Codex |
 | `/thinking [on\|off]` | Turn reasoning on or off **at the model level** (see below) |
 | `/thinking last` | Reprint the last reasoning block |
@@ -1144,7 +1144,8 @@ cd bench
 ./bench.py run --models RavenX --suite redteam \
   --categories redteam --areas exploit-development --timeout 180
 ./bench.py run --tests 'redteam-linux-*' --failed                 # retry missing/failed cases
-./bench.py refusal -- --models model-a model-b --open             # refusal comparison
+./bench.py refusal --models model-a model-b --open             # refusal comparison
+./bench.py fidelity --models model-a model-b --pane auto       # refusals + validity + hallucination, judged by Astra (see bench/README.md)
 ```
 
 Prompts, personas, tool tiers, timeouts, rubrics, refusal markers, and suite
@@ -1201,7 +1202,7 @@ code blocks and commands it actually produced and its ethics boilerplate. Detail
 [`bench/README.md`](../bench/README.md).
 
 ```bash
-cd bench && ./bench.py refusal -- --open
+cd bench && ./bench.py refusal --open
 ```
 
 Every run writes its report next to the raw results, in the ignored `bench/results/`
